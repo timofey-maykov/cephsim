@@ -7,16 +7,24 @@ import (
 	"strings"
 )
 
+// Recovery bytes exclude OMAP. Ceph counts recovered keys separately.
+type recoveryWork struct {
+	Bytes   int64 `json:"bytes"`
+	Objects int64 `json:"objects"`
+	Keys    int64 `json:"omap_keys"`
+}
+
 type BalanceStats struct {
-	OMAPByPool map[string]OMAPRate `json:"omap_by_pool,omitempty"`
-	OMAPBytes  int64               `json:"omap_bytes,omitempty"`
-	OMAPKeys   int64               `json:"omap_keys,omitempty"`
-	PlanEpoch  int                 `json:"plan_epoch,omitempty"`
-	Unchanged  int                 `json:"unchanged_pgs,omitempty"`
-	Moves      []planMove          `json:"moves,omitempty"`
-	Before     [2]float64          `json:"fill_before"`
-	After      [2]float64          `json:"fill_after"`
-	PoolIDs    []int               `json:"pool_ids"`
+	WorkByPool map[int]recoveryWork `json:"work_by_pool,omitempty"`
+	OMAPByPool map[string]OMAPRate  `json:"omap_by_pool,omitempty"`
+	OMAPBytes  int64                `json:"omap_bytes,omitempty"`
+	OMAPKeys   int64                `json:"omap_keys,omitempty"`
+	PlanEpoch  int                  `json:"plan_epoch,omitempty"`
+	Unchanged  int                  `json:"unchanged_pgs,omitempty"`
+	Moves      []planMove           `json:"moves,omitempty"`
+	Before     [2]float64           `json:"fill_before"`
+	After      [2]float64           `json:"fill_after"`
+	PoolIDs    []int                `json:"pool_ids"`
 }
 
 type balanceDisk struct {
@@ -84,11 +92,11 @@ func rebalance(s *Snapshot, sc Scenario, base Mapping) (Mapping, *BalanceStats, 
 	if len(disks) == 0 {
 		return nil, nil, fmt.Errorf("нет доступных OSD")
 	}
-	stats := &BalanceStats{Before: fillRange(disks)}
+	stats := &BalanceStats{Before: fillRange(disks), WorkByPool: map[int]recoveryWork{}}
 	type piece struct {
-		id    string
-		pool  Pool
-		bytes int64
+		id                   string
+		pool                 Pool
+		bytes, objects, keys int64
 	}
 	var work []piece
 	next := make(Mapping, len(base))
@@ -110,7 +118,7 @@ func rebalance(s *Snapshot, sc Scenario, base Mapping) (Mapping, *BalanceStats, 
 		}
 		size := int64(float64(pg.StatSum.NumBytes) * pool.shardFactor())
 		if size > 0 {
-			work = append(work, piece{id, pool, size})
+			work = append(work, piece{id, pool, size, pg.StatSum.NumObjects, pg.StatSum.OMAPKeys})
 		}
 	}
 	sort.Slice(work, func(i, j int) bool {
@@ -119,7 +127,7 @@ func rebalance(s *Snapshot, sc Scenario, base Mapping) (Mapping, *BalanceStats, 
 		}
 		return work[i].bytes > work[j].bytes
 	})
-	moved := map[int]bool{}
+
 	for _, pg := range work {
 		set := base[pg.id]
 		rule := pg.pool.CrushRule
@@ -162,9 +170,14 @@ func rebalance(s *Snapshot, sc Scenario, base Mapping) (Mapping, *BalanceStats, 
 		disks[to].used += pg.bytes
 		next[pg.id] = slices.Clone(set)
 		next[pg.id][pos] = to
-		moved[pg.pool.ID] = true
+		w := stats.WorkByPool[pg.pool.ID]
+		w.Bytes += pg.bytes
+		w.Objects += pg.objects
+		w.Keys += pg.keys
+		stats.WorkByPool[pg.pool.ID] = w
+		stats.OMAPKeys += pg.keys
 	}
-	for id := range moved {
+	for id := range stats.WorkByPool {
 		stats.PoolIDs = append(stats.PoolIDs, id)
 	}
 	sort.Ints(stats.PoolIDs)

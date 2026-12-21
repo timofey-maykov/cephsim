@@ -728,7 +728,7 @@ func assess(r *Result, sc Scenario) []Reason {
 			}
 		}
 		if r.MovedObjects > 0 && (r.MovedBytes-b.OMAPBytes)/r.MovedObjects < 4096 {
-			add(LevelWarn, "Мало байт на объект. Время зависит от числа объектов и OMAP. ETA по байтам может быть неточной.")
+			add(LevelWarn, "Мало байт на объект. При проверке прогресса следите за числом объектов и ключей OMAP.")
 		}
 	}
 	if r.Incomplete > 0 {

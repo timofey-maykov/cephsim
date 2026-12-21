@@ -61,6 +61,10 @@ func TestBalanceMapping(t *testing.T) {
 	if err = json.Unmarshal(raw, &plan); err != nil || plan.MovedBytes != bytes || bytes == 0 || plan.Scenario.Action != ActRebalance || len(plan.Rebalance.PoolIDs) != 1 {
 		t.Fatal(err, plan)
 	}
+	targets, err := plan.targets()
+	if err != nil || targets[plan.Rebalance.PoolIDs[0]].Objects != r.MovedObjects || len(plan.Rebalance.WorkByPool) != 1 {
+		t.Fatal(targets, err)
+	}
 	if len(r.Variants) != 3 || r.Variants[0].Time <= r.Variants[2].Time {
 		t.Fatal(r.Variants)
 	}
