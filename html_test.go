@@ -15,6 +15,7 @@ func TestHTMLReports(t *testing.T) {
 		ActMaintenance: func(sc *Scenario) { sc.Targets, sc.NoOut = []string{"host-01"}, true },
 		ActFailure:     func(sc *Scenario) { sc.Targets = []string{"rack1"} },
 		ActDrain:       func(sc *Scenario) { sc.Targets = []string{"host-02"} },
+		ActRebalance:   func(sc *Scenario) { sc.GapPP = 5 },
 		ActExpand:      func(sc *Scenario) { sc.Add = hs },
 		ActPGNum:       func(sc *Scenario) { sc.Pool, sc.PGNum = "rbd", 8192 },
 	}

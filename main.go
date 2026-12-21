@@ -21,7 +21,8 @@ const usage = `cephsim - симулятор изменений и отказов
 
   cephsim collect   -o DIR                    снять снимок кластера (нужен доступ к ceph CLI)
   cephsim calibrate -snap DIR -prometheus URL скорость recovery по истории в Prometheus
-  cephsim simulate  -snap DIR -action A -target T [флаги]
+  cephsim simulate  -snap DIR -action A [-target T] [флаги]
+  cephsim eta -plan plan.json -start RFC3339 -prometheus URL -selector MATCHERS
   cephsim verify    -snap DIR                   сверить раскладку с osdmaptool и pg ls
   cephsim report    -snap DIR > cluster.html    карта рисков: отказ и обслуживание каждого хоста и домена, rolling, место
   cephsim version                               версия
@@ -30,6 +31,7 @@ const usage = `cephsim - симулятор изменений и отказов
   maintenance   хост выключается на окно работ и возвращается (-noout, -window)
   drain         вывод навсегда: OSD живы, пока с них уезжают данные
   failure       внезапная потеря хоста, стойки или OSD
+  rebalance     выравнивание заполненности OSD (-pool, -gap-pp)
   expand        новые хосты с OSD (-add, можно несколько раз)
   rule          пул на другое CRUSH-правило (-pool и -rule или -new-rule)
   pgnum         новый pg_num пула (-pool, -pg-num)
@@ -59,6 +61,8 @@ func main() {
 		err = cmdSimulate(os.Args[2:])
 	case "collect":
 		err = cmdCollect(os.Args[2:])
+	case "eta":
+		err = cmdETA(os.Args[2:])
 	case "calibrate":
 		err = cmdCalibrate(os.Args[2:])
 	case "verify":
@@ -104,15 +108,16 @@ func parseSlots(s string) (map[string]float64, error) {
 func cmdSimulate(args []string) error {
 	fs := flag.NewFlagSet("simulate", flag.ExitOnError)
 	snap := fs.String("snap", "", "каталог снимка (cephsim collect)")
-	action := fs.String("action", ActMaintenance, "maintenance | drain | failure | expand | rule | pgnum | rolling")
+	action := fs.String("action", ActMaintenance, "maintenance | drain | failure | expand | rule | pgnum | rolling | rebalance")
 	var adds multiFlag
 	fs.Var(&adds, "add", "expand: host=ИМЯ[,count=N],rack=..|root=..,osds=N,size=16T,class=hdd (повторяется)")
-	poolName := fs.String("pool", "", "rule, pgnum: имя или id пула")
+	poolName := fs.String("pool", "", "rule, pgnum, rebalance: имя или id пула")
 	ruleName := fs.String("rule", "", "rule: существующее CRUSH-правило")
 	newRule := fs.String("new-rule", "", "rule: новое правило replicated|erasure|msr,fd=host,class=hdd[,root=default][,per=N][,name=..]")
 	pgNum := fs.Int("pg-num", 0, "pgnum: новый pg_num (pgp_num станет таким же)")
 	maxPG := fs.Int("max-pg-per-osd", 0, "mon_max_pg_per_osd (по умолчанию из снимка, иначе 250)")
 	parallel := fs.Int("parallel", 0, "rolling: не больше N хостов в партии (0 - сколько позволяет доступность)")
+	gapPP := fs.Float64("gap-pp", 5, "rebalance: минимальная разница заполнения для переноса, п.п.")
 	gap := fs.Duration("gap", 15*time.Minute, "rolling: пауза между партиями")
 	assumeClean := fs.Bool("assume-clean", false, "доступность по up-наборам, как после завершения текущего recovery/backfill")
 	target := fs.String("target", "", "хост, стойка или OSD из CRUSH-дерева, через запятую")
@@ -131,7 +136,7 @@ func cmdSimulate(args []string) error {
 	fs.Parse(args)
 
 	switch *action {
-	case ActMaintenance, ActDrain, ActFailure, ActExpand, ActRule, ActPGNum, ActRolling:
+	case ActMaintenance, ActDrain, ActFailure, ActExpand, ActRule, ActPGNum, ActRolling, ActRebalance:
 	default:
 		return fmt.Errorf("-action: %q", *action)
 	}
@@ -196,6 +201,11 @@ func cmdSimulate(args []string) error {
 		}
 	}
 	switch *action {
+	case ActRebalance:
+		sc.GapPP = *gapPP
+		if *target != "" || *noout || *assumeClean {
+			return fmt.Errorf("rebalance: нужен чистый снимок без -target, -noout и -assume-clean")
+		}
 	case ActExpand:
 		if len(adds) == 0 {
 			return fmt.Errorf("expand: нужен -add")

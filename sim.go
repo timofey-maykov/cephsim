@@ -16,7 +16,8 @@ const (
 	ActExpand      = "expand"      // новые хосты с OSD
 	ActRule        = "rule"        // пул переводится на другое CRUSH-правило
 	ActPGNum       = "pgnum"       // смена pg_num пула
-	ActRolling     = "rolling"     // обслуживание хостов по очереди: расписание партий
+	ActRebalance   = "rebalance"
+	ActRolling     = "rolling" // обслуживание хостов по очереди: расписание партий
 )
 
 // degrading: сценарии, где копии теряются, и доступность считается по acting-set.
@@ -26,6 +27,7 @@ func degrading(a string) bool { return a == ActMaintenance || a == ActFailure ||
 func withTargets(a string) bool { return a == ActMaintenance || a == ActFailure || a == ActDrain }
 
 type Scenario struct {
+	GapPP     float64            `json:"gap_pp,omitempty"`
 	Action    string             `json:"action"`
 	Targets   []string           `json:"targets"`
 	NoOut     bool               `json:"noout"`
@@ -97,6 +99,7 @@ type OSDProj struct {
 
 // Core - всё, что не зависит от backfills, noout и окна: доступность и новая раскладка.
 type Core struct {
+	Rebalance     *BalanceStats
 	OSDs          []int
 	Hosts         []string
 	TotalPGs      int
@@ -143,6 +146,7 @@ type Variant struct {
 }
 
 type Result struct {
+	Rebalance         *BalanceStats         `json:"rebalance,omitempty"`
 	Scenario          Scenario              `json:"scenario"`
 	Epoch             int                   `json:"osdmap_epoch"`
 	OSDs              []int                 `json:"osds"`
@@ -311,7 +315,18 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 	c.Remapped = true
 	// Раскладка до и после считается своим портом CRUSH: osdmaptool не умеет out для группы OSD.
 	base := s.baseMapping()
-	next := ch.after.MapAll(ch.pools)
+	var next Mapping
+	if sc.Action == ActRebalance {
+		var err error
+		next, c.Rebalance, err = rebalance(s, sc, base)
+		if err != nil {
+			return nil, err
+		}
+		b := c.Rebalance
+		c.Change = fmt.Sprintf("Заполнение OSD %.1f–%.1f%% → %.1f–%.1f%%. Порог %.1f п.п. Модель по байтам, выбор PG у Ceph Balancer может отличаться. Время без пауз между итерациями.", 100*b.Before[0], 100*b.Before[1], 100*b.After[0], 100*b.After[1], sc.GapPP)
+	} else {
+		next = ch.after.MapAll(ch.pools)
+	}
 	c.PGPerOSD = pgPerOSD(base, next, s.Placement, ch.after)
 
 	// Куски данных: PG целиком, а при смене pg_num - доли старых PG в новых.
@@ -400,7 +415,7 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 				p.InObj += objs
 			}
 			from := src
-			if sc.Action == ActDrain && i < len(old) && down[old[i]] {
+			if i < len(old) && (sc.Action == ActRebalance || sc.Action == ActDrain && down[old[i]]) {
 				from = old[i]
 			}
 			if p := c.OSDProj[from]; p != nil {
@@ -550,7 +565,7 @@ func remainingCurve(c *Core, sc Scenario, total time.Duration) [][2]float64 {
 // Finalize собирает итог для конкретных backfills/noout/окна.
 func Finalize(s *Snapshot, c *Core, sc Scenario) *Result {
 	r := &Result{
-		Added: c.Added, Change: c.Change, PGPerOSD: c.PGPerOSD, Undersized0: c.Undersized0, LostFromUnder: c.LostFromUnder,
+		Rebalance: c.Rebalance, Added: c.Added, Change: c.Change, PGPerOSD: c.PGPerOSD, Undersized0: c.Undersized0, LostFromUnder: c.LostFromUnder,
 		Scenario: sc, Epoch: s.Dump.Epoch, OSDs: c.OSDs, Hosts: c.Hosts, TotalPGs: c.TotalPGs,
 		Degraded: c.Degraded, Inactive: c.Inactive, Incomplete: c.Incomplete, AtRisk: c.AtRisk,
 		Ratios: [3]float64{s.Dump.NearFullRatio, s.Dump.BackfillFullRatio, s.Dump.FullRatio},
@@ -741,6 +756,8 @@ func plan(r *Result, sc Scenario) []string {
 		h = r.Hosts[0]
 	}
 	switch sc.Action {
+	case ActRebalance:
+		return []string{"ceph balancer status", "ceph -s", "Сохранить прогноз JSON до запуска. После старта уточнить ETA по метрикам через cephsim eta."}
 	case ActMaintenance:
 		if sc.NoOut {
 			p := []string{
@@ -816,6 +833,10 @@ func Variants(s *Snapshot, c *Core, sc Scenario) []Variant {
 	var list []v
 	if sc.Action == ActMaintenance {
 		list = []v{{"с noout", true, 2}, {"без noout, backfills 2", false, 2}, {"без noout, backfills 6", false, 6}}
+	} else if sc.Action == ActRebalance {
+		for i := 1; i <= 3; i++ {
+			list = append(list, v{fmt.Sprintf("backfills %d", i), false, i})
+		}
 	} else {
 		list = []v{{"бережно, backfills 1", false, 1}, {"баланс, backfills 3", false, 3}, {"быстро, backfills 6", false, 6}}
 	}
@@ -840,7 +861,7 @@ func Variants(s *Snapshot, c *Core, sc Scenario) []Variant {
 			best, bestScore = i, score
 		}
 	}
-	if best >= 0 {
+	if best >= 0 && sc.Action != ActRebalance {
 		out[best].Best = true
 	}
 	return out

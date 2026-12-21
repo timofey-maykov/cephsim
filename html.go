@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"html/template"
 	"io"
@@ -32,7 +33,16 @@ type poolRow struct {
 	Level string
 }
 
+type transferRow struct {
+	Name, Host, Volume, Direction string
+	Width                         int
+}
+
 type htmlData struct {
+	Cluster, Snapshot, Heading string
+	Transfers                  []transferRow
+	Disks                      []OSDProj
+
 	Title, Subtitle, Change string
 	Source                  []string
 	Verdict, VerdictText    string
@@ -233,7 +243,7 @@ func fillSVG(r *Result) template.HTML {
 			cls += " newbar"
 		}
 		fmt.Fprintf(&b, `<rect x="%.2f" y="%.1f" width="%.2f" height="%.1f" class="bar %s"><title>%s (%s): %s → %s</title></rect>`,
-			x, y(p.After), math.Max(bw-0.4, 0.6), (H-B)-y(p.After), cls, osdName(p.ID), p.Host, pct1(p.Before), pct1(p.After))
+			x, y(p.After), math.Max(bw-0.4, 0.6), (H-B)-y(p.After), cls, osdName(p.ID), template.HTMLEscapeString(p.Host), pct1(p.Before), pct1(p.After))
 		fmt.Fprintf(&b, `<line x1="%.2f" x2="%.2f" y1="%.1f" y2="%.1f" class="before"/>`, x, x+math.Max(bw-0.4, 0.6), y(p.Before), y(p.Before))
 	}
 	for i, name := range []string{"nearfull", "backfillfull", "full"} {
@@ -258,7 +268,7 @@ func curveSVG(curve [][2]float64) template.HTML {
 	if len(curve) < 2 {
 		return ""
 	}
-	const W, H, L, B = 960.0, 200.0, 44.0, 26.0
+	const W, H, L, B = 620.0, 214.0, 55.0, 28.0
 	T := curve[len(curve)-1][0]
 	x := func(h float64) float64 { return L + h/T*(W-L-10) }
 	y := func(v float64) float64 { return 8 + (1-v)*(H-B-8) }
@@ -267,7 +277,7 @@ func curveSVG(curve [][2]float64) template.HTML {
 	for _, v := range []float64{0, 0.25, 0.5, 0.75, 1} {
 		fmt.Fprintf(&b, `<line x1="%.0f" x2="%.0f" y1="%.1f" y2="%.1f" class="grid"/><text x="%.0f" y="%.1f" class="ax" text-anchor="end">%.0f%%</text>`, L, W-10, y(v), y(v), L-6, y(v)+4, v*100)
 	}
-	step := niceStep(T)
+	step := niceStep(T * 2)
 	for h := 0.0; h <= T+1e-9; h += step {
 		fmt.Fprintf(&b, `<text x="%.1f" y="%.0f" class="ax" text-anchor="middle">%s</text>`, x(h), H-8, hoursLabel(h))
 	}
@@ -280,9 +290,12 @@ func curveSVG(curve [][2]float64) template.HTML {
 	// когда останется 10% - хвост узкого места
 	for _, p := range curve {
 		if p[1] <= 0.1 {
-			fmt.Fprintf(&b, `<line x1="%.1f" x2="%.1f" y1="8" y2="%.0f" class="mark"/><text x="%.1f" y="20" class="ax">90%% переехало за %s</text>`, x(p[0]), x(p[0]), H-B, x(p[0])+6, hoursLabel(p[0]))
+			fmt.Fprintf(&b, `<line x1="%.1f" x2="%.1f" y1="8" y2="%.0f" class="mark"/><text x="%.1f" y="20" class="ax">90%% за %s</text>`, x(p[0]), x(p[0]), H-B, math.Min(x(p[0])+8, W-165), dur(time.Duration(p[0]*float64(time.Hour))))
 			break
 		}
+	}
+	for _, p := range curve {
+		fmt.Fprintf(&b, `<circle class="sample" cx="%.1f" cy="%.1f" r="5"><title>Через %s осталось %.1f%%</title></circle>`, x(p[0]), y(p[1]), hoursLabel(p[0]), 100*p[1])
 	}
 	b.WriteString(`</svg>`)
 	return template.HTML(b.String())
@@ -377,7 +390,22 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 	if cluster == "" {
 		cluster = "кластер"
 	}
-	d.Subtitle = fmt.Sprintf("%s · %d OSD · %s PG · osd_max_backfills=%d", cluster, len(s.DF), num(r.TotalPGs), sc.Backfills)
+	d.Cluster, d.Snapshot, d.Heading = cluster, s.Meta.CollectedAt, actionTitle(sc)
+	d.Subtitle = fmt.Sprintf("%d OSD   /   %s PG   /   osd_max_backfills = %d", len(s.DF), num(r.TotalPGs), sc.Backfills)
+	if sc.Action == ActRebalance {
+		d.Heading = "Балансировка OSD"
+		if sc.Pool != "" {
+			d.Heading += " · " + sc.Pool
+		}
+		if r.Rebalance != nil {
+			b := r.Rebalance
+			d.Notes = append(d.Notes, fmt.Sprintf("Заполнение OSD до работ от %s до %s, после от %s до %s. Порог переноса %.1f п.п.", pct1(b.Before[0]), pct1(b.Before[1]), pct1(b.After[0]), pct1(b.After[1]), sc.GapPP))
+		}
+		d.Change = ""
+		if r.Verdict == LevelOK {
+			d.VerdictText = "Доступность сохраняется"
+		}
+	}
 
 	lvl := func(bad bool, warn bool) string {
 		switch {
@@ -420,17 +448,59 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 		d.Bottleneck = fmt.Sprintf("Дольше всех работает %s на %s: принимает %s (%s объектов), отдаёт %s. Время упирается %s.",
 			osdName(b.ID), b.Host, bytesH(b.In), objsH(b.InObj), bytesH(b.Out), why)
 	}
+	if sc.Action == ActRebalance && r.Bottleneck != nil && len(d.KPIs) == 3 {
+		b := r.Bottleneck
+		d.KPIs[0], d.KPIs[1] = d.KPIs[1], d.KPIs[0]
+		d.KPIs[0].Label = "Время backfill"
+		d.KPIs[0].Note = "Без пауз между итерациями"
+		d.KPIs[1].Label = "Объём переноса"
+		d.KPIs[2].Label = "Пик заполнения OSD"
+		d.KPIs[2].Note = "До работ " + pct1(r.MaxBefore.Before)
+		d.KPIs = append(d.KPIs, kpi{"Узкое место", osdName(b.ID), b.Host, "info"})
+	}
+	if r.Remapped {
+		disks := append([]OSDProj(nil), r.projs...)
+		volume := func(p OSDProj) int64 { return max(p.In, p.Out) }
+		sort.Slice(disks, func(i, j int) bool {
+			a, b := volume(disks[i]), volume(disks[j])
+			if a == b {
+				return disks[i].ID < disks[j].ID
+			}
+			return a > b
+		})
+		for _, p := range disks {
+			if volume(p) == 0 || len(d.Transfers) == 5 {
+				break
+			}
+			dir := "приём"
+			if p.Out > p.In {
+				dir = "отдача"
+			}
+			d.Transfers = append(d.Transfers, transferRow{osdName(p.ID), p.Host, bytesH(volume(p)), dir, int(math.Round(100 * float64(volume(p)) / float64(volume(disks[0]))))})
+		}
+	}
 	if v := r.view; v != nil {
 		d.Tree, d.TreeLegend = buildTree(v, r)
 	}
+	d.Disks = r.projs
 	d.FillSVG = fillSVG(r)
-	d.FillNote = fmt.Sprintf("Столбик - заполненность OSD после работ, серая черта - сейчас. Выше nearfull: было %d OSD, станет %d.", r.NearfullBefore, r.NearfullAfter)
+	d.FillNote = fmt.Sprintf("Столбцы показывают прогноз, тёмные отметки показывают исходное заполнение. OSD выше nearfull до работ %d, после %d.", r.NearfullBefore, r.NearfullAfter)
 	if len(r.Added) > 0 {
 		d.FillNote += fmt.Sprintf(" Новые OSD (%d шт., с обводкой) заполнятся до %s - %s.", len(r.Added), pct1(r.AddedFill[0]), pct1(r.AddedFill[1]))
 	}
 	if r.Remapped && !r.Stalled {
 		d.CurveSVG = curveSVG(r.curve)
-		d.CurveNote = "Оценка: каждый OSD равномерно принимает и отдаёт свои данные за своё время; кривая - худшая из сторон приёма и отдачи. Длинный хвост - узкое место."
+		d.CurveNote = "В расчёте скорость каждого OSD постоянна."
+		if sc.Action == ActRebalance {
+			d.CurveNote = "Ceph Balancer может выбрать другие PG. Прогноз дан для выравнивания по объёму данных."
+			if b := r.Bottleneck; b != nil && b.Limit == "bytes" && sc.SlotMBps[b.Class] > 0 {
+				dir := "принимает"
+				if b.Out > b.In {
+					dir = "отдаёт"
+				}
+				d.Bottleneck = fmt.Sprintf("Длительность определяет %s. Он %s %s при расчётной скорости %.1f МБ/с.", osdName(b.ID), dir, bytesH(max(b.In, b.Out)), sc.SlotMBps[b.Class]*float64(sc.Backfills))
+			}
+		}
 	}
 	for _, class := range sortedKeys(r.Clients) {
 		v := r.Clients[class]
@@ -448,6 +518,7 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 func rollingData(s *Snapshot, r *RollingResult) *htmlData {
 	sc := r.Scenario
 	d := &htmlData{
+		Cluster: s.Meta.Cluster, Snapshot: s.Meta.CollectedAt, Heading: fmt.Sprintf("Обслуживание хостов (%d)", r.Hosts),
 		Title:   fmt.Sprintf("cephsim: обслуживание %d хостов по очереди", r.Hosts),
 		Verdict: levelName[r.Verdict], VerdictText: verdictText[r.Verdict], Reasons: r.Reasons,
 		Source: sourceLines(s, s.Calibration, sc), Blocked: r.Blocked,
@@ -509,20 +580,29 @@ func rollingData(s *Snapshot, r *RollingResult) *htmlData {
 
 func WriteHTML(w io.Writer, d *htmlData) error {
 	t := template.Must(template.New("r").Funcs(template.FuncMap{
-		"num": num, "bytes": bytesH, "dur": dur, "lvl": func(l Level) string { return levelName[l] }, "add": func(a, b int) int { return a + b }, "css": func() template.CSS { return template.CSS(htmlCSS) },
+		"pct": pct1, "num": num, "bytes": bytesH, "dur": dur, "lvl": func(l Level) string { return levelName[l] }, "add": func(a, b int) int { return a + b }, "css": func() template.CSS { return template.CSS(htmlCSS + scenarioCSS) },
 	}).Parse(htmlTemplate))
 	return t.Execute(w, d)
 }
 
+//go:embed scenario.css
+var scenarioCSS string
+
 const htmlTemplate = `<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
-<style>{{css}}</style></head><body><main>
-<h1>{{.Title}}</h1><p class="sub">{{.Subtitle}}{{if .Change}}<br>{{.Change}}{{end}}</p>
-
-<section class="card verdict {{.Verdict}}"><div class="badge">{{if eq .Verdict "ok"}}✔{{else if eq .Verdict "warn"}}▲{{else}}✖{{end}} {{.VerdictText}}</div>
-<div>{{if .Reasons}}<ul class="reasons">{{range .Reasons}}<li class="{{lvl .Level}}">{{.Text}}</li>{{end}}</ul>{{else}}Данные остаются доступны, места хватает.{{end}}</div></section>
-
+<style>{{css}}</style></head><body>
+<header><div class="rail"><strong><svg width="26" height="28" viewBox="0 0 26 28" aria-hidden="true"><path fill="currentColor" d="M1 7 13 1l12 6-12 6zM1 10l12 6 12-6v4l-12 6-12-6zM1 17l12 6 12-6v4l-12 6-12-6z"/></svg>cephsim</strong>
+{{if .Cluster}}<span class="clusterid">{{.Cluster}}</span>{{end}}
+<span class="stamp">{{if .Snapshot}}Снимок {{.Snapshot}}{{end}}</span>
+<button type="button" onclick="window.print()"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 6V2h10v4M5 14H2V6h16v8h-3M5 11h10v7H5zM14 8.5h2"/></svg>Печать</button></div></header>
+<main>
+<div class="intro"><div><h1>{{.Heading}}</h1><p class="sub">{{.Subtitle}}</p></div>
+<section class="card verdict {{.Verdict}}"><div class="badge">{{.VerdictText}}</div></section></div>
+{{if .Change}}<p class="change">{{.Change}}</p>{{end}}
+{{if .Reasons}}<ul class="reasons">{{range .Reasons}}<li class="{{lvl .Level}}">{{.Text}}</li>{{end}}</ul>{{end}}
+<nav><a href="#overview">Обзор</a>{{if .FillSVG}}<a href="#fill">OSD</a>{{end}}{{if .Pools}}<a href="#pools">Пулы</a>{{end}}{{if .Tree}}<a href="#cluster">Топология</a>{{end}}{{if .Plan}}<a href="#plan">План</a>{{end}}<a href="#sources">Источники</a></nav>
+<div id="overview"></div>
 <div class="kpis">{{range .KPIs}}<div class="kpi {{.Level}}"><div class="l">{{.Label}}</div><div class="v">{{.Value}}</div><div class="n">{{.Note}}</div></div>{{end}}</div>
 
 {{if .GanttSVG}}<section class="card" id="schedule"><h2>Расписание</h2>{{.GanttSVG}}
@@ -533,13 +613,17 @@ const htmlTemplate = `<!doctype html>
 {{if .Blocked}}<h2 style="margin-top:16px">Нельзя выключать даже поодиночке</h2><ul class="blocked">{{range .Blocked}}<li><b>{{.Host}}</b>: {{.Inactive}} inactive, {{.Incomplete}} incomplete{{if eq .FromUndersized (add .Inactive .Incomplete)}} - только из-за PG, неполных уже сейчас: дождаться HEALTH_OK{{else}} - сначала drain или исправить правила пулов{{end}}</li>{{end}}</ul>{{end}}
 </section>{{end}}
 
-{{if .Tree}}<section class="card" id="cluster"><h2>Кластер</h2><div class="tree">{{range .Tree}}{{template "box" .}}{{end}}</div>
-<div class="legend">{{range .TreeLegend}}<span class="chip {{.Class}}">{{.Name}}</span>{{end}}</div>
-<p class="note">У каждого хоста - максимальная заполненность его OSD после работ.</p></section>{{end}}
-
-{{if .FillSVG}}<section class="card" id="fill"><h2>Заполненность OSD</h2>{{.FillSVG}}<p class="note">{{.FillNote}}</p></section>{{end}}
-
-{{if .CurveSVG}}<section class="card" id="progress"><h2>Ход переезда</h2>{{.CurveSVG}}<p class="note">{{.Bottleneck}} {{.CurveNote}}</p></section>{{else if .Bottleneck}}<section class="card"><h2>Узкое место</h2><p>{{.Bottleneck}}</p></section>{{end}}
+{{if .CurveSVG}}<div class="plots">
+<section class="card" id="progress"><h2>Ход переезда</h2><div class="caption">Осталось перенести, %</div>{{.CurveSVG}}</section>
+{{if .Transfers}}<section class="card rank"><h2>Нагрузка на OSD</h2><div class="caption">Крупнейшие переносы по объёму приёма или отдачи</div>
+{{range .Transfers}}<div class="transfer" title="{{.Host}}"><b>{{.Name}}</b><span>{{.Direction}}</span><meter min="0" max="100" value="{{.Width}}"></meter><strong>{{.Volume}}</strong></div>{{end}}</section>{{end}}</div>
+<p class="explain">{{.Bottleneck}} {{.CurveNote}}</p>{{else if .Bottleneck}}<section class="card"><h2>Узкое место</h2><p>{{.Bottleneck}}</p></section>{{end}}
+{{if .FillSVG}}<section class="card" id="fill"><h2>Заполненность OSD</h2><div class="tw">{{.FillSVG}}</div><p class="note">{{.FillNote}}</p>
+{{if .Disks}}<details id="disks"><summary>Данные по каждому OSD ({{len .Disks}})</summary>
+<div class="filters"><input type="search" aria-label="Поиск по OSD или хосту" placeholder="OSD или имя хоста"><label><input type="checkbox"> Только с переносами</label><output></output></div>
+<div class="tw"><table><thead><tr><th>OSD</th><th>Хост</th><th class="r">До</th><th class="r">После</th><th class="r">Приём</th><th class="r">Отдача</th></tr></thead><tbody>
+{{range .Disks}}<tr data-move="{{if or .In .Out}}1{{else}}0{{end}}"><td>osd.{{.ID}}</td><td>{{.Host}}</td><td class="r">{{pct .Before}}</td><td class="r">{{pct .After}}</td><td class="r">{{if .In}}{{bytes .In}}{{else}}·{{end}}</td><td class="r">{{if .Out}}{{bytes .Out}}{{else}}·{{end}}</td></tr>{{end}}
+</tbody></table></div></details>{{end}}</section>{{end}}
 
 {{if .Clients}}<section class="card"><h2>Клиенты во время recovery (mClock)</h2><div class="tw"><table><thead><tr><th>класс</th><th>нагрузка на OSD</th><th class="r">нужно клиентам</th><th class="r">профиль даёт</th><th class="r">остаётся recovery</th></tr></thead><tbody>
 {{range .Clients}}<tr class="{{if .Starved}}warn{{else}}ok{{end}}"><td>{{.Class}}</td><td>{{.Load}}</td><td class="r">{{.Demand}}</td><td class="r">{{.Cap}}</td><td class="r">{{.Rec}}</td></tr>{{end}}
@@ -549,16 +633,42 @@ const htmlTemplate = `<!doctype html>
 {{range .Variants}}<tr class="{{if .Best}}best {{end}}{{lvl .Verdict}}"><td>{{.Name}}{{if .Best}} - рекомендуем{{end}}</td><td class="r">{{bytes .Moved}}</td><td class="r">{{if .Stalled}}не завершится{{else}}{{dur .Time}}{{end}}</td><td><span class="pill {{lvl .Verdict}}">{{lvl .Verdict}}</span></td></tr>{{end}}
 </tbody></table></div></section>{{end}}
 
-{{if .Pools}}<section class="card"><h2>Пулы</h2><div class="tw"><table><thead><tr><th>пул</th><th>тип</th><th class="r">PG</th><th class="r">degraded</th><th class="r">недоступно</th><th class="r">без запаса</th><th class="r">remapped</th><th class="r">undersized</th></tr></thead><tbody>
+{{if .Pools}}<section class="card" id="pools"><h2>Пулы</h2><div class="tw"><table><thead><tr><th>пул</th><th>тип</th><th class="r">PG</th><th class="r">degraded</th><th class="r">недоступно</th><th class="r">без запаса</th><th class="r">remapped</th><th class="r">undersized</th></tr></thead><tbody>
 {{range .Pools}}{{template "pool" .}}{{end}}</tbody></table>
 {{if .PoolsMore}}<details><summary>ещё {{len .PoolsMore}} пулов</summary><table><tbody>{{range .PoolsMore}}{{template "pool" .}}{{end}}</tbody></table></details>{{end}}
 </div>{{range .Notes}}<p class="note">{{.}}</p>{{end}}</section>{{end}}
 
-{{if .Plan}}<section class="card"><h2>План</h2><ol class="plan">{{range .Plan}}<li>{{if .Cmd}}<div class="cmd"><code>{{.Text}}</code><button type="button" onclick="cp(this)">копировать</button></div>{{else}}{{.Text}}{{end}}</li>{{end}}</ol></section>{{end}}
+{{if .Tree}}<section class="card" id="cluster"><h2>Кластер</h2><div class="tree">{{range .Tree}}{{template "box" .}}{{end}}</div>
+<div class="legend">{{range .TreeLegend}}<span class="chip {{.Class}}">{{.Name}}</span>{{end}}</div>
+<p class="note">У каждого хоста - максимальная заполненность его OSD после работ.</p></section>{{end}}
 
-<footer class="card"><b>Откуда данные</b><ul>{{range .Source}}<li>{{.}}</li>{{end}}</ul></footer>
+{{if .Plan}}<section class="card" id="plan"><h2>План</h2><ol class="plan">{{range .Plan}}<li>{{if .Cmd}}<div class="cmd"><code>{{.Text}}</code><button type="button" onclick="cp(this)">копировать</button></div>{{else}}{{.Text}}{{end}}</li>{{end}}</ol></section>{{end}}
+
+<footer class="card" id="sources"><b>Откуда данные</b><ul>{{range .Source}}<li>{{.}}</li>{{end}}</ul></footer>
 </main>
-<script>function cp(b){var t=b.previousElementSibling.textContent;function ok(){b.textContent='скопировано';setTimeout(function(){b.textContent='копировать'},1500)}
+<script>
+const disks=document.getElementById('disks');
+if(disks){
+ const [search,moving]=disks.querySelectorAll("input");
+ const rows=[...disks.querySelectorAll("tbody tr")];
+ function filterDisks(){
+ let count=0;
+ const q=search.value.trim().toLowerCase();
+ for(const row of rows){
+ row.hidden=(moving.checked && row.dataset.move==="0") || ![row.cells[0],row.cells[1]].some(c=>c.textContent.toLowerCase().includes(q));
+ if(!row.hidden) count++;
+ }
+ disks.querySelector("output").textContent=count+" из "+rows.length;
+ }
+ disks.addEventListener("input",filterDisks);filterDisks();
+}
+const tabs=[...document.querySelectorAll("nav a")];
+function selectTab(){
+ const current=scrollY+innerHeight>=document.documentElement.scrollHeight-1?tabs[tabs.length-1]:tabs.filter(a=>document.querySelector(a.hash).getBoundingClientRect().top<=100).pop()||tabs[0];
+ for(const a of tabs) a.classList.toggle("selected",a===current);
+}
+addEventListener("scroll",selectTab,{passive:true});selectTab();
+function cp(b){var t=b.previousElementSibling.textContent;function ok(){b.textContent='скопировано';setTimeout(function(){b.textContent='копировать'},1500)}
 if(navigator.clipboard){navigator.clipboard.writeText(t).then(ok,function(){})}else{var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');ok()}catch(e){}a.remove()}}</script>
 </body></html>
 {{define "box"}}<div class="box"><div class="t">{{.Type}} <b>{{.Name}}</b></div>{{if .Hosts}}<div class="chips">{{range .Hosts}}<span class="chip {{.Class}}" title="{{.Title}}">{{.Name}}<small>{{.Note}}</small></span>{{end}}</div>{{end}}{{if .Kids}}<div class="kids">{{range .Kids}}{{template "box" .}}{{end}}</div>{{end}}</div>{{end}}
@@ -890,9 +1000,31 @@ const clusterTemplate = `<!doctype html>
 
 <section class="card"><h2>Словарь</h2><dl class="gl">{{range .Glossary}}<dt>{{.Short}}</dt><dd>{{.Long}}</dd>{{end}}</dl></section>
 
-<footer class="card"><b>Откуда данные</b><ul>{{range .Source}}<li>{{.}}</li>{{end}}</ul></footer>
+<footer class="card" id="sources"><b>Откуда данные</b><ul>{{range .Source}}<li>{{.}}</li>{{end}}</ul></footer>
 </main>
-<script>function cp(b){var t=b.previousElementSibling.textContent;function ok(){b.textContent='скопировано';setTimeout(function(){b.textContent='копировать'},1500)}
+<script>
+const disks=document.getElementById('disks');
+if(disks){
+ const [search,moving]=disks.querySelectorAll("input");
+ const rows=[...disks.querySelectorAll("tbody tr")];
+ function filterDisks(){
+ let count=0;
+ const q=search.value.trim().toLowerCase();
+ for(const row of rows){
+ row.hidden=(moving.checked && row.dataset.move==="0") || ![row.cells[0],row.cells[1]].some(c=>c.textContent.toLowerCase().includes(q));
+ if(!row.hidden) count++;
+ }
+ disks.querySelector("output").textContent=count+" из "+rows.length;
+ }
+ disks.addEventListener("input",filterDisks);filterDisks();
+}
+const tabs=[...document.querySelectorAll("nav a")];
+function selectTab(){
+ const current=scrollY+innerHeight>=document.documentElement.scrollHeight-1?tabs[tabs.length-1]:tabs.filter(a=>document.querySelector(a.hash).getBoundingClientRect().top<=100).pop()||tabs[0];
+ for(const a of tabs) a.classList.toggle("selected",a===current);
+}
+addEventListener("scroll",selectTab,{passive:true});selectTab();
+function cp(b){var t=b.previousElementSibling.textContent;function ok(){b.textContent='скопировано';setTimeout(function(){b.textContent='копировать'},1500)}
 if(navigator.clipboard){navigator.clipboard.writeText(t).then(ok,function(){})}else{var a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');ok()}catch(e){}a.remove()}}</script>
 </body></html>
 {{define "rbox"}}<div class="box {{.Class}}"><div class="t">{{.Type}} <b>{{.Name}}</b>{{if .Note}}<span class="bn">{{.Note}}</span>{{end}}</div>{{if .Hosts}}<div class="chips">{{range .Hosts}}<span class="chip {{.Class}}" title="{{.Title}}">{{.Name}}<small>{{.Note}}</small></span>{{end}}</div>{{end}}{{if .Kids}}<div class="kids">{{range .Kids}}{{template "rbox" .}}{{end}}</div>{{end}}</div>{{end}}

@@ -360,3 +360,46 @@ func (m *Map) FailureDomain(id int) string {
 	}
 	return fd
 }
+
+// LeafDomains returns eligible devices and their failure domains under the
+// exact take bucket (including class shadows). Reject multi-stage rules.
+func (m *Map) LeafDomains(rule int) (map[int]int, error) {
+	r := m.Rules[rule]
+	if r == nil {
+		return nil, fmt.Errorf("нет CRUSH-правила %d", rule)
+	}
+	steps := r.steps
+	for len(steps) > 0 && strings.HasPrefix(steps[0].op, "set_") {
+		steps = steps[1:]
+	}
+	if len(steps) != 3 || steps[0].op != "take" || (steps[1].op != "chooseleaf_firstn" && steps[1].op != "chooseleaf_indep") || steps[2].op != "emit" {
+		return nil, fmt.Errorf("rebalance: правило %s не поддерживается, нужен один chooseleaf", r.Name)
+	}
+	out := map[int]int{}
+	var walk func(int, int) error
+	walk = func(id, domain int) error {
+		if id >= 0 {
+			if _, dup := out[id]; dup || domain >= 0 {
+				return fmt.Errorf("неоднозначный домен osd.%d", id)
+			}
+			out[id] = domain
+			return nil
+		}
+		b := m.bucket(id)
+		if b == nil {
+			return fmt.Errorf("нет бакета %d", id)
+		}
+		if b.Type == steps[1].arg2 {
+			domain = id
+		}
+		for i, child := range b.Items {
+			if b.Weights[i] > 0 {
+				if err := walk(child, domain); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return out, walk(steps[0].arg1, 0)
+}

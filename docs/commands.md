@@ -5,14 +5,15 @@ cephsim collect   -o DIR                       снять снимок клас�
 cephsim verify    -snap DIR                    сверить раскладку с osdmaptool и pg ls
 cephsim calibrate -snap DIR -prometheus URL    скорость recovery и клиентская нагрузка по истории
 cephsim simulate  -snap DIR -action A [флаги]  посчитать сценарий
+cephsim eta       -plan FILE -start TIME ...  уточнить ETA по метрикам
 cephsim report    -snap DIR > cluster.html     карта рисков всего кластера
 ```
 
-Сборка: `go build -o cephsim .` (Go 1.22+). Бинарник один, внешних зависимостей нет. Для `verify` нужен `osdmaptool`: в `PATH`, в каталоге из `-ceph-bin` или в docker-образе Ceph.
+Соберите бинарник командой `go build -o cephsim .` и добавьте его в `PATH` или запускайте как `./cephsim`. Для `verify` нужен локальный `osdmaptool` или Docker.
 
 ## collect
 
-Снимает снимок: набор файлов, по которым дальше считается всё остальное. Запускается там, где работает `ceph` CLI с правами admin.
+`collect` сохраняет состояние кластера в каталог из `-o`. Запускайте там, где есть доступ к Ceph CLI. Для нового снимка заведите отдельный каталог, чтобы не подхватить старую калибровку.
 
 | Флаг | По умолчанию | Что |
 |------|--------------|-----|
@@ -20,7 +21,7 @@ cephsim report    -snap DIR > cluster.html     карта рисков всег�
 | `-ceph CMD` | `ceph` | как вызывать ceph: `"sudo ceph"`, `"cephadm shell -- ceph"` |
 | `-name NAME` | - | имя кластера для отчёта |
 
-Выполняются **только команды чтения**:
+В кластере `collect` выполняет только команды чтения.
 
 | Файл | Команда | Зачем |
 |------|---------|-------|
@@ -31,59 +32,21 @@ cephsim report    -snap DIR > cluster.html     карта рисков всег�
 | `osd_df.json` | `ceph osd df -f json` | размер и занятость каждого OSD, класс |
 | `pg_ls.json` | `ceph pg ls -f json` | up и acting каждой PG, байты и объекты |
 | `status.json` | `ceph status -f json` | текущая скорость записи (`write_bytes_sec`) для догона после noout |
-| `ec_profiles.json` | `ceph osd erasure-code-profile get <p>` | k и m для EC-пулов; у нас пустой `{}` |
+| `ec_profiles.json` | `ceph osd erasure-code-profile get <p>` | параметры EC-пулов. Если их нет, файл содержит `{}` |
 | `meta.json` | `ceph config show osd.N ...`, `ceph config get mon mon_max_pg_per_osd` | время снимка, `osd_max_backfills`, mClock, `mon_max_pg_per_osd` |
 
-`meta.json` снимается с одного OSD каждого класса. Ключи `osd_op_queue`, `osd_mclock_profile`, `osd_mclock_max_capacity_iops_{hdd,ssd}` и `osd_mclock_max_sequential_bandwidth_{hdd,ssd}` описывают mClock, для профиля `custom` дополнительно снимаются резервы, веса и лимиты (`osd_mclock_scheduler_*`).
-
-Размер снимка определяет в основном `pg_ls.json`: на 4,5 тыс. PG - около 11 MB, на 20 тыс. PG - около 50 MB. Снимок отражает момент съёмки: после крупных изменений в кластере снимайте заново.
+Для оценки mClock берём профиль планировщика, IOPS и пропускную способность по одному OSD на тип диска. Если параметры на хостах разные, проверьте значения в `meta.json`.
 
 ### Снимок без cephsim на кластере
 
-Если запускать cephsim на кластере нельзя, снимок снимается с рабочей машины по ssh: на кластере нужен только `sudo ceph`.
+Передайте SSH в `-ceph`. Бинарник останется на вашей машине, туда же запишется снимок.
 
 ```bash
-SNAP=snap-prod; H=admin@ceph-mon-01; mkdir -p $SNAP
-r() { ssh $H "sudo -n ceph $* 2>/dev/null"; }
-# бинарная osdmap через base64, чтобы не испортить байты в терминале
-ssh $H 'sudo -n ceph osd getmap 2>/dev/null | base64 -w0' | base64 -d > $SNAP/osdmap.bin
-for x in "osd_dump.json:osd dump -f json" "osd_tree.json:osd tree -f json" \
-         "crush.json:osd crush dump -f json" "osd_df.json:osd df -f json" \
-         "pg_ls.json:pg ls -f json" "status.json:status -f json"; do
-  r ${x#*:} > $SNAP/${x%%:*}
-done
-echo '{}' > $SNAP/ec_profiles.json   # если есть EC-пулы: ceph osd erasure-code-profile get <p> -f json по каждому профилю
+SNAP="$HOME/cephsim-data/snap-demo"
+cephsim collect -o "$SNAP" -name demo -ceph "ssh -T admin@mon.example.org sudo -n ceph"
 ```
 
-`meta.json` в этом случае пишется вручную по выводу `ceph config show`:
-
-```bash
-ssh $H 'for k in osd_max_backfills osd_op_queue osd_mclock_profile \
-  osd_mclock_max_capacity_iops_hdd osd_mclock_max_sequential_bandwidth_hdd; do
-  echo $k $(sudo -n ceph config show osd.<HDD-OSD> $k); done
-  for k in mon_max_pg_per_osd mon_osd_down_out_subtree_limit mon_osd_min_in_ratio; do
-  echo $k $(sudo -n ceph config get mon $k); done'
-```
-
-```json
-{
-  "collected_at": "2026-10-27 12:17",
-  "cluster": "PROD",
-  "osd_max_backfills": 1,
-  "osd_mclock_profile": "high_client_ops",
-  "mclock": {
-    "osd_op_queue": "mclock_scheduler",
-    "profile": "high_client_ops",
-    "capacity_iops": {"hdd": 8000, "ssd": 60000},
-    "capacity_bytes_s": {}
-  },
-  "mon_max_pg_per_osd": 3000,
-  "mon_osd_down_out_subtree_limit": "rack",
-  "mon_osd_min_in_ratio": 0.75
-}
-```
-
-`capacity_bytes_s` пуст, если параметра `osd_mclock_max_sequential_bandwidth_*` нет: в Quincy 17.2.6 и раньше его нет, и ограничение mClock тогда не моделируется (см. [calibration.md](calibration.md#mclock)).
+Каждая команда открывает отдельное подключение. Нужен вход без запроса пароля. Проверьте, что при входе в stdout не попадает приветствие, иначе оно окажется в JSON и бинарной карте.
 
 ## verify
 
@@ -96,59 +59,62 @@ ssh $H 'for k in osd_max_backfills osd_op_queue osd_mclock_profile \
 | `-ceph-bin DIR` | - | каталог с локальными `osdmaptool` и `crushtool` |
 | `-out-osd N` | первый существующий | OSD для проверки out |
 
-Три сверки по всем PG всех пулов:
+Сначала `verify` сравнивает раскладку с `osdmaptool --test-map-pgs-dump-all`, потом повторяет проверку с `--mark-out N`. Для снимка из `collect` дополнительно сверяет `up` каждой PG с `pg_ls.json`.
 
-1. Текущая раскладка против `osdmaptool --test-map-pgs-dump-all`.
-2. Один OSD в out против `osdmaptool --mark-out N`.
-3. Текущая раскладка против up из `pg_ls.json` (для реальных снимков). Это главная проверка: так кластер раскладывает PG на самом деле.
-
-Сравниваются **up**-наборы. `osdmaptool --test-map-pgs-dump` (без `-all`) печатает acting с учётом `pg_temp`, а во время backfill он отличается от up. Из-за этого на кластере с идущим backfill первая версия verify показывала сотни ложных расхождений.
-
-```
-  ✔ текущая раскладка vs osdmaptool    19649 PG совпали
-  ✔ out osd.0 vs osdmaptool --mark-out 19649 PG совпали
-  ✔ текущая раскладка vs up из pg ls   19649 PG совпали
-```
-
-Образ Ceph может быть новее кластера: формат osdmap обратно совместим. Кластер на Quincy 17.2.6 сверялся образом v20.
+Если во время сбора менялась карта, повторите `collect`. Про разницу между `up` и `acting` подробнее в [проверках](accuracy.md#как-проверить-свой-снимок).
 
 ## calibrate
 
-Считает по истории Prometheus или VictoriaMetrics скорость одного backfill-слота, предел объектов в секунду и клиентскую нагрузку на OSD. Результат записывается в `DIR/calibration.json`, и `simulate` подхватывает его сам. Подробно о методе - в [calibration.md](calibration.md).
+`calibrate` берёт из Prometheus или VictoriaMetrics скорость на активную PG, число объектов в секунду и клиентскую нагрузку. Результат пишет в `calibration.json` рядом со снимком. При следующем запуске `simulate` и `report` прочитают файл сами.
 
 | Флаг | По умолчанию | Что |
 |------|--------------|-----|
 | `-snap DIR` | - | снимок, куда писать `calibration.json` |
-| `-prometheus URL` | - | API Prometheus; для кластерной VictoriaMetrics - `http://victoria-metrics:8428/select/0/prometheus` |
-| `-selector` | - | доп. матчеры, обязательно, если в хранилище метрик несколько кластеров: `'cluster="PROD"'` |
+| `-prometheus URL` | - | API Prometheus; для кластерной VictoriaMetrics укажите URL с путём `/select/0/prometheus` |
+| `-selector` | - | метки одного кластера, например `'cluster="demo"'` |
 | `-since` | `30d` | глубина истории (`30d`, `72h`) |
 | `-step` | `5m` | шаг выборки и окно `rate()`; растёт сам, если точек больше 10 000 |
-| `-source` | `auto` | `osd` - per-OSD счётчик, `pool` - метрики пулов, `auto` - сначала osd, потом pool |
-| `-metric` | `ceph_osd_recovery_bytes` | счётчик байт recovery на OSD |
-| `-backfills` | `1` | `osd_max_backfills`, действовавший в этот период |
-| `-percentile` | `75` | какой перцентиль скорости занятого OSD брать |
+| `-source` | `pool` | `pool` и `auto` считают скорость на активную PG, `osd` включает прежний расчёт по OSD |
+| `-metric` | `ceph_osd_recovery_bytes` | только для `-source osd`, счётчик байт recovery на OSD |
+| `-backfills` | `1` | только для `-source osd`, значение `osd_max_backfills` за период |
+| `-percentile` | `75` | перцентиль скорости на активную PG или на занятый OSD при `-source osd` |
 | `-min-mbps` | `1` | ниже - OSD или пул не считается занятым recovery |
 
 Переменная `CEPHSIM_PROM_TOKEN` - bearer-токен, если API требует авторизации.
 
-```
-Калибровка (osd) по http://victoria-metrics:8428/select/0/prometheus за 30d
-  класс   замеров    OSD   p50 MB/s   p90 MB/s      слот MB/s
-  hdd       33661    372        5.2       47.2           35.2
-  класс   замеров  пулов   p50 об/с   p90 об/с      слот об/с
-  hdd       10894    110       16.5       30.2           24.0
-  клиенты на OSD: ...
+```bash
+cephsim calibrate -snap "$SNAP" -prometheus "$PROM_URL" -selector 'cluster="demo"' -since 30d
 ```
 
-Обращайте внимание на «замеров»: класс с единицами замеров откалиброван ненадёжно. Например, у SSD 2 замера, если recovery на SSD в этот период почти не было. Тогда задайте скорость явно через `simulate -slot-mbps`.
+Посмотрите, сколько замеров нашлось для каждого класса. Если за месяц backfill прошёл один раз за пару минут, лучше взять период побольше. [Как проверить калибровку](calibration.md).
+
+## eta
+
+```bash
+cephsim eta -plan "$WORK/plan.json" -start "$START" \
+  -prometheus "$PROM_URL" -selector 'cluster="demo"' -window 30m
+```
+
+| Флаг | Что передать |
+|---|---|
+| `-plan` | JSON из `simulate -action rebalance -format json` с ненулевым объёмом |
+| `-start` | время начала работ в RFC3339 с часовым поясом |
+| `-prometheus` | тот же адрес API, что и в `calibrate` |
+| `-selector` | метки одного кластера без фигурных скобок |
+| `-window` | окно для средней скорости, по умолчанию `30m`. Шаг в одну минуту |
+| `-format` | `text` по умолчанию или `json` |
+
+В JSON `as_of` показывает конец последней полной минуты, `window_seconds` задаёт длину окна. Объёмы в байтах лежат в `planned_bytes`, `recovery_bytes` и `remaining_bytes`. Скорость в `bytes_per_second`. Если перенесли весь расчётный объём или скорость за окно нулевая, поля `estimated_finish` не будет. Причина в `status`.
+
+Запрос охватывает от 1 до 10 000 полных минут с начала работ. При пропуске данных хотя бы по одному пулу из плана команда вернёт ошибку. [Пример от сбора снимка до пересчёта ETA](rebalance.md).
 
 ## report
 
-Сводный отчёт по кластеру - «карта рисков». Отвечает сразу на типовые вопросы перед любым окном работ, без перебора сценариев вручную.
+Проверяет по очереди хосты, стойки и ряды. Если нужно понять, какие хосты можно выключить сегодня, начните с колонки «сейчас».
 
 ```bash
-cephsim report -snap snap-prod > prod-cluster.html
-cephsim report -snap snap-prod -window 1h -format json > prod-cluster.json
+cephsim report -snap "$SNAP" > cluster.html
+cephsim report -snap "$SNAP" -window 1h -format json > cluster.json
 ```
 
 | Флаг | По умолчанию | Что |
@@ -161,7 +127,7 @@ cephsim report -snap snap-prod -window 1h -format json > prod-cluster.json
 | `-max-pg-per-osd` | из `meta.json`, иначе 250 | `mon_max_pg_per_osd` |
 | `-format` | `html` | `html` или `json` |
 
-Что считается для **каждого** бакета CRUSH-дерева от хоста и выше (хосты, стойки, ряды; корень - нет):
+Для каждого бакета от хоста до ряда, кроме корня, есть три расчёта.
 
 | Проверка | Как | Что показывает |
 |----------|-----|----------------|
@@ -169,24 +135,9 @@ cephsim report -snap snap-prod -window 1h -format json > prod-cluster.json
 | внезапный отказ | failure с полной перебалансировкой | недоступные PG, заполненность после, переполнение, переезд и время |
 | сейчас | maintenance по acting из `pg ls` | сколько PG станут недоступны, если выключить прямо сейчас, пока идёт recovery |
 
-Первые две проверки делаются для здорового кластера: по up-наборам, как после HEALTH_OK. Так они показывают риски конструкции - правил, размещения, места. Колонка «сейчас» показывает отдельно, что блокирует текущая деградация.
+Первые две проверки используют `up`. Для колонки «сейчас» берём `acting`. Если сейчас хост выключить нельзя, а по `up` всё в порядке, проверьте, на каких PG ещё идёт восстановление.
 
-Плюс:
-- расписание обслуживания всех хостов (как `simulate -action rolling -assume-clean`);
-- заполненность OSD и запас до nearfull: сколько сырого места можно занять, пока первый OSD не дойдёт до nearfull, если всё растёт пропорционально текущему;
-- пулы: группы по типу и `min_size`, 10 самых больших;
-- состояние кластера из `ceph status`.
-
-Отчёт рассчитан на человека, который не знает Ceph изнутри. Сверху вниз:
-
-1. **Коротко** - два-три предложения простым языком: в каком состоянии кластер, что можно делать сейчас, что главное запланировать.
-2. **Ответы на частые вопросы** со светофором: можно ли прямо сейчас выключить хост; переживёт ли кластер отказ хоста, стойки, ряда; хватает ли места; сколько займёт обслуживание всех хостов; насколько надёжно хранятся данные.
-3. **Риски по срочности**: «Сделать сейчас» (текущее состояние: восстановление, флаги, health), «Запланировать» (конструкция: правила, размещение, пороги, пулы), «Хорошие новости» (например, обслуживание партиями). Каждый риск - карточка: что не так, чем грозит (с цифрами и именами), что сделать; команды для инженера свёрнуты под кнопкой.
-4. Ключевые цифры, карта отказов и план обслуживания.
-5. Свёрнутые подробности для инженеров: таблицы по каждому ряду, стойке и хосту, заполненность дисков, пулы.
-6. **Словарь**: OSD, PG, noout, nearfull, backfillfull, min_size, HEALTH_OK, out. В тексте рисков эти термины подчёркнуты пунктиром и объясняются при наведении.
-
-Какие риски распознаются:
+В отчёте также есть расписание обслуживания, запас места до nearfull и список самых больших пулов. Запас считается при условии, что занятое место на OSD растёт пропорционально текущему заполнению.
 
 | Риск | Когда |
 |------|-------|
@@ -200,12 +151,6 @@ cephsim report -snap snap-prod -window 1h -format json > prod-cluster.json
 | кластер не в HEALTH_OK | проверки из `ceph status` с расшифровкой частых кодов |
 | слишком много PG на OSD | максимум выше `mon_max_pg_per_osd` |
 
-`collect` снимает `mon_osd_down_out_subtree_limit` и `mon_osd_min_in_ratio` в `meta.json`.
-
-Разделы HTML после рисков: ключевые цифры, «Карта отказов» (дерево, цвет хоста - худшее из обслуживания и отказа, рамка стойки или ряда - что будет при потере всего домена), таблицы по уровням (ряды, стойки, хосты; опасные сверху), расписание (диаграмма Ганта), заполненность OSD, пулы.
-
-Время: 5 доменов и 4,5 тыс. PG - 0,15 с, 61 домен и 19,6 тыс. PG - около 5 с.
-
 ## simulate
 
 ```
@@ -217,7 +162,7 @@ cephsim simulate -snap DIR -action ACTION [флаги]
 | Флаг | По умолчанию | Что |
 |------|--------------|-----|
 | `-snap DIR` | - | снимок |
-| `-action` | `maintenance` | `maintenance`, `failure`, `drain`, `expand`, `rule`, `pgnum`, `rolling` |
+| `-action` | `maintenance` | `maintenance`, `failure`, `drain`, `rebalance`, `expand`, `rule`, `pgnum`, `rolling` |
 | `-target` | - | имена из `ceph osd tree` через запятую: `host-07`, `rack2`, `row2`, `osd.12`. Обязателен для maintenance, failure, drain |
 | `-backfills N` | из `meta.json`, иначе 2 | `osd_max_backfills` во время работ |
 | `-slot-mbps` | калибровка, иначе `hdd=40,ssd=150,nvme=300` | скорость одного слота по классам, MB/s |
@@ -226,7 +171,7 @@ cephsim simulate -snap DIR -action ACTION [флаги]
 | `-client-ops`, `-client-mbps` | - | нагрузка на один OSD вручную, для всех классов; отменяет `-client-load` |
 | `-assume-clean` | выкл. | доступность по up-наборам, то есть как после завершения текущего recovery или backfill |
 | `-max-pg-per-osd` | из `meta.json`, иначе 250 | `mon_max_pg_per_osd` |
-| `-compare` | выкл. | сравнить варианты: noout или нет, `osd_max_backfills` 1/3/6 |
+| `-compare` | выкл. | для rebalance сравнить 1, 2 и 3 backfills. [Остальные варианты](model.md#сравнение-вариантов) |
 | `-format` | `text` | `text`, `json` или `html` |
 | `-no-color` | выкл. | без ANSI-цветов (в пайпе цвет выключается сам) |
 
@@ -239,7 +184,8 @@ cephsim simulate -snap DIR -action ACTION [флаги]
 | `-noout` | maintenance | данные не переносятся, пока хост выключен |
 | `-window` | maintenance, rolling | длительность работ (на партию в rolling), по умолчанию `3h` |
 | `-add SPEC` | expand | новый хост; флаг повторяется. Формат - в [scenarios.md](scenarios.md#expand) |
-| `-pool` | rule, pgnum | имя или id пула |
+| `-pool` | rule, pgnum, rebalance | имя или ID пула. Для rebalance можно не указывать |
+| `-gap-pp` | rebalance | минимальная разница заполнения в процентных пунктах, по умолчанию 5 |
 | `-rule` | rule | существующее CRUSH-правило |
 | `-new-rule SPEC` | rule | новое правило. Формат - в [scenarios.md](scenarios.md#rule) |
 | `-pg-num N` | pgnum | новый `pg_num`; `pgp_num` станет таким же |
@@ -248,40 +194,28 @@ cephsim simulate -snap DIR -action ACTION [флаги]
 
 ### HTML-отчёт
 
-`-format html` пишет в stdout один самодостаточный HTML-файл: без интернета, внешних скриптов и шрифтов, со светлой и тёмной темой, читается и с телефона. Его можно приложить к заявке на работы или переслать.
+Весь отчёт помещается в один HTML-файл. Для просмотра достаточно браузера.
 
 ```bash
-cephsim simulate -snap snap-prod -action drain -target host-07 -compare -format html > drain-host-07.html
-cephsim simulate -snap snap-prod -action rolling -window 2h -assume-clean -format html > rolling.html
+cephsim simulate -snap "$SNAP" -action drain -target host-07 -compare -format html > drain-host-07.html
+cephsim simulate -snap "$SNAP" -action rolling -window 2h -assume-clean -format html > rolling.html
 ```
 
-Разделы отчёта сверху вниз:
+В разделе OSD откройте таблицу под графиком. Поиск работает по имени хоста и номеру OSD. Фильтр «Только с переносами» оставляет диски, которые будут принимать или отдавать данные.
 
-| Раздел | Что показывает |
-|--------|----------------|
-| вердикт | цветная плашка «безопасно / можно, с условиями / нельзя» и причины |
-| главные цифры | недоступно PG, без запаса, переедет, время, максимальная заполненность OSD; цвет полосы - уровень риска |
-| Кластер | дерево CRUSH до хостов: выключаемые и выводимые хосты, новые хосты, у каждого - максимальная заполненность OSD после работ |
-| Заполненность OSD | столбик на каждый OSD после работ, серая черта - сейчас, пунктир - nearfull, backfillfull, full; новые OSD обведены |
-| Ход переезда | оценка доли ещё не переехавших данных во времени и отметка «90% переехало за …»; под графиком - узкое место |
-| Клиенты (mClock) | сколько ёмкости OSD нужно клиентам, сколько даёт профиль, сколько остаётся recovery |
-| Варианты | при `-compare`: переезд, время, итог; рекомендуемый выделен |
-| Пулы | сначала проблемные; первые 12, остальные под «ещё N пулов» |
-| План | шаги; команды в блоках с кнопкой «копировать» |
-| Откуда данные | снимок, калибровка или значения по умолчанию, нагрузка, напоминание о `verify` |
+График показывает, сколько данных ещё осталось перенести. Модель считает скорость каждого OSD постоянной. На практике к концу работ могут остаться несколько PG на одном медленном диске.
 
-Для `rolling` вместо дерева и графиков заполненности - диаграмма Ганта по партиям (окно и догон записей), таблица партий, хосты, которые нельзя выключать, с причиной, и план по партиям.
-
-Кривая хода переезда - оценка: каждый OSD равномерно принимает и отдаёт свои данные за своё время, берётся худшая из сторон. Конечная точка совпадает с временем recovery модели, форма кривой - приближение.
+Для `rolling` в отчёте есть расписание по группам и список хостов, которые нельзя выключить даже по одному.
 
 ### JSON-вывод
 
-`-format json` выдаёт ту же информацию, что текстовый отчёт. Длительности (`recovery_time`, `catchup_time`, `window`, `time`, `start`, `gap`, `total_time`) - в **наносекундах** (Go `time.Duration`). Доли заполненности - от 0 до 1.
+`-format json` выдаёт ту же информацию, что текстовый отчёт. Длительности (`recovery_time`, `catchup_time`, `window`, `time`, `start`, `gap`, `total_time`) - в **наносекундах** (Go `time.Duration`). Значение 0,8 соответствует заполнению на 80%. Прогноз выше 1 означает, что данные не поместятся.
 
 Сценарии кроме rolling:
 
 | Поле | Что |
 |------|-----|
+| `rebalance` | `fill_before` и `fill_after` содержат минимум и максимум заполнения. В `pool_ids` только пулы с переносами |
 | `scenario` | входные параметры, включая скорости и нагрузку, с которыми считалось |
 | `verdict` | `ok`, `warn`, `bad` |
 | `reasons[]` | `{level, text}` - почему такой вердикт |

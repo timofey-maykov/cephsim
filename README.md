@@ -1,80 +1,65 @@
 # cephsim
 
-Симулятор «что будет, если…» для Ceph. Работает на снимке кластера и в кластере ничего не меняет. Отвечает на вопросы до начала работ:
+Перед работами на Ceph обычно нужно понять, можно ли выключить хост, сколько данных поедет и хватит ли места на остальных OSD. cephsim считает это на копии карты кластера. Для расчёта хватает снимка. Доступ к Ceph нужен только на время сбора.
 
-- можно ли выключить хост, стойку или ряд, и сколько PG станут inactive;
-- сколько данных переедет и сколько это займёт с учётом клиентской нагрузки;
-- не переполнятся ли OSD;
-- в каком порядке и какими партиями обслуживать хосты;
-- что будет после добавления хостов, смены CRUSH-правила или `pg_num`.
+## Попробовать на тестовом кластере
 
-Раскладку PG считает собственный порт CRUSH и логики OSDMap на Go. На проверенных рабочих кластерах она совпадает с `osdmaptool` и с `ceph pg ls` по каждой PG.
-
-## Состояние
-
-| Что | Статус |
-|-----|--------|
-| Раскладка PG (CRUSH, upmap, reweight) | совпадает один в один на двух рабочих кластерах (4 513 PG; 19 649 PG с 8 251 `pg_upmap_items`) и на синтетике (4 608 PG) |
-| Порт CRUSH против `crushtool --test` | 25 проверок по 4 096 входов, все совпадают (Ceph v20) |
-| Время recovery | один back-test на реальном восстановлении: факт 17,7 ч, модель 16,0 ч |
-| Replicated-пулы | проверены на реальных кластерах (Ceph 17 и 20) |
-| **EC-пулы** | **на кластерах, где проверялся cephsim, EC-пулов не было.** Логика EC (шард 1/k, incomplete при < k живых шардов, indep- и MSR-правила) проверена только юнит-тестами и `crushtool` на синтетике, на реальных данных - нет. См. [docs/accuracy.md](docs/accuracy.md#ec) |
-
-## Быстрый старт
+В репозитории есть [синтетический снимок](testdata/snap-synthetic). В нём 3 стойки, 12 хостов, 144 OSD и один пул `rbd` с тремя копиями. Для сборки нужен Go 1.22 или новее.
 
 ```bash
-go install github.com/timofey-maykov/cephsim@latest   # или из клона: go build -o cephsim .
-
-# 1. снимок кластера (на admin-ноде, только команды чтения)
-./cephsim collect -o snap-prod -name PROD -ceph "sudo ceph"
-
-# 2. один раз на кластер: сверить раскладку со штатным osdmaptool
-./cephsim verify -snap snap-prod
-
-# 3. скорость recovery и клиентская нагрузка по истории VictoriaMetrics
-./cephsim calibrate -snap snap-prod -prometheus http://victoria-metrics:8428/select/0/prometheus \
-  -selector 'cluster="PROD"' -since 30d -backfills 1
-
-# 4. сценарии
-./cephsim simulate -snap snap-prod -action maintenance -target host-07 -noout -window 3h -compare
-./cephsim simulate -snap snap-prod -action rolling -window 2h -assume-clean
-
-# 5. отчёт для браузера: один HTML-файл, можно приложить к заявке на работы
-./cephsim simulate -snap snap-prod -action drain -target host-07 -compare -format html > drain-host-07.html
-
-# 6. карта рисков всего кластера: отказ и обслуживание каждого хоста, стойки, ряда
-./cephsim report -snap snap-prod > prod-cluster.html
+go build -o cephsim .
+./cephsim simulate -snap testdata/snap-synthetic -action failure -target rack1
+./cephsim simulate -snap testdata/snap-synthetic -action rebalance -backfills 1 -compare
 ```
 
-Примеры HTML-отчётов на синтетическом кластере лежат в `reports/`: `cluster.html` - карта рисков, остальные - отдельные сценарии.
+В первом случае смотрим, сколько PG останется без запаса при потере стойки. Во втором прикидываем время балансировки при разных значениях `osd_max_backfills`. На тестовом снимке нет истории recovery, поэтому скорость берётся из настроек по умолчанию.
 
-Если на admin-ноде нет cephsim, снимок можно снять с рабочей машины через `ssh`, см. [docs/commands.md](docs/commands.md#снимок-без-cephsim-на-кластере).
+## Посчитать на своём кластере
+
+Снимки и отчёты лучше хранить за пределами репозитория. В них есть имена хостов, пулы, топология и адрес источника метрик.
+
+```bash
+WORK="$HOME/cephsim-data"
+SNAP="$WORK/snap-demo"
+mkdir -p "$WORK"
+./cephsim collect -o "$SNAP" -name demo -ceph "sudo ceph"
+./cephsim verify -snap "$SNAP"
+```
+
+Для `verify` нужен `osdmaptool` или Docker. Если запускаете cephsim с ноутбука, [снимок можно собрать по SSH](docs/commands.md#снимок-без-cephsim-на-кластере).
+
+Для оценки времени лучше взять скорость из истории recovery. В `PROM_URL` укажите адрес Prometheus или VictoriaMetrics, в `-selector` подставьте метку своего кластера.
+
+```bash
+./cephsim calibrate -snap "$SNAP" -prometheus "$PROM_URL" \
+  -selector 'cluster="demo"' -since 30d
+
+./cephsim simulate -snap "$SNAP" -action maintenance -target host-07 -noout -window 3h
+./cephsim simulate -snap "$SNAP" -action rebalance -backfills 1 -format html > "$WORK/rebalance.html"
+./cephsim report -snap "$SNAP" > "$WORK/cluster.html"
+```
+
+`simulate` считает один сценарий. `report` по очереди проверяет отказ и обслуживание каждого хоста, стойки и ряда. Оба отчёта открываются в браузере без доступа к кластеру.
 
 ## Сценарии
 
-| `-action` | Что моделирует |
-|-----------|----------------|
-| `maintenance` | хост выключается на окно работ и возвращается, с `-noout` или без |
-| `failure` | внезапная потеря хоста, стойки, ряда или OSD |
-| `drain` | вывод навсегда: CRUSH-вес 0, данные уезжают с живых OSD |
-| `expand` | новые хосты с OSD |
-| `rule` | пул переводится на другое или новое CRUSH-правило |
-| `pgnum` | новый `pg_num` пула |
-| `rolling` | обслуживание хостов по очереди: партии и расписание |
+| Задача | `-action` |
+|---|---|
+| Выключить хост на время работ | [maintenance](docs/scenarios.md#maintenance) |
+| Проверить отказ OSD, хоста или стойки | [failure](docs/scenarios.md#failure) |
+| Вывести OSD или хост из кластера | [drain](docs/scenarios.md#drain) |
+| Выровнять заполнение OSD и уточнить ETA после старта | [rebalance](docs/rebalance.md) |
+| Добавить хосты | [expand](docs/scenarios.md#expand) |
+| Сменить CRUSH-правило пула | [rule](docs/scenarios.md#rule) |
+| Изменить число PG | [pgnum](docs/scenarios.md#pgnum) |
+| Разбить хосты на группы для обслуживания | [rolling](docs/scenarios.md#rolling) |
 
-Подробно - в [docs/scenarios.md](docs/scenarios.md).
+## Что проверить перед работами
 
-## Документация
+Если идёт recovery, смотрите на текущий `acting`. Флаг `-assume-clean` показывает, что будет после восстановления. Решать по этому расчёту, можно ли выключать хост прямо сейчас, рискованно.
 
-| Документ | О чём |
-|----------|-------|
-| [docs/commands.md](docs/commands.md) | все команды и флаги, файлы снимка, JSON- и HTML-вывод |
-| [docs/scenarios.md](docs/scenarios.md) | каждый сценарий: что делает, флаги, примеры, как читать результат |
-| [docs/model.md](docs/model.md) | как считаются доступность, переезд, заполненность, время и вердикт |
-| [docs/calibration.md](docs/calibration.md) | откуда берутся скорость слота и клиентская нагрузка, модель mClock |
-| [docs/accuracy.md](docs/accuracy.md) | как проверена точность, что не проверено, ограничения |
-| [docs/development.md](docs/development.md) | устройство кода, тесты, фикстуры |
+Время backfill зависит от нагрузки, размера объектов и того, какие PG поедут. У штатного balancer план может отличаться. Для EC пока есть только проверки на синтетике.
 
-## Лицензия
+[Команды и флаги](docs/commands.md) · [Калибровка](docs/calibration.md) · [Расчёт](docs/model.md) · [Проверки и ограничения](docs/accuracy.md) · [Разработка](docs/development.md)
 
-MIT, см. [LICENSE](LICENSE).
+[Лицензия MIT](LICENSE)

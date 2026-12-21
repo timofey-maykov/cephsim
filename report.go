@@ -94,6 +94,11 @@ func actionTitle(sc Scenario) string {
 			mode = "noout"
 		}
 		return fmt.Sprintf("обслуживание %s, %s, окно %s", t, mode, dur(sc.Window))
+	case ActRebalance:
+		if sc.Pool != "" {
+			return "балансировка OSD, пул " + sc.Pool
+		}
+		return "балансировка OSD"
 	case ActDrain:
 		return "вывод навсегда (drain) " + t
 	case ActExpand:
@@ -149,7 +154,7 @@ func PrintReport(w io.Writer, s *Snapshot, r *Result, color bool) {
 		p("  копии не теряются: данные переезжают, пока старые OSD работают (PG remapped, не degraded)\n")
 	}
 
-	how := map[string]string{ActDrain: "CRUSH-вес 0", ActExpand: "новые бакеты и OSD, вес = размер в TiB", ActRule: "новое правило пула", ActPGNum: "новый pg_num и pgp_num"}[sc.Action]
+	how := map[string]string{ActRebalance: "переносы PG по заполненности", ActDrain: "CRUSH-вес 0", ActExpand: "новые бакеты и OSD, вес = размер в TiB", ActRule: "новое правило пула", ActPGNum: "новый pg_num и pgp_num"}[sc.Action]
 	if how == "" {
 		how = "out и down, reweight 0"
 	}

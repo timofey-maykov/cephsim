@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,7 +37,7 @@ type Calibration struct {
 	Until            string               `json:"until"`
 	Step             string               `json:"step"`
 	Percentile       int                  `json:"percentile"`
-	HistoryBackfills int                  `json:"history_backfills"`
+	HistoryBackfills int                  `json:"history_backfills,omitempty"`
 	Classes          map[string]ClassStat `json:"classes"`
 	SlotMBps         map[string]float64   `json:"slot_mbps"`
 	// Объектов/с на один слот, по пулам: ceph_pool_recovering_objects_per_sec / PG в recovery.
@@ -248,8 +249,8 @@ func CalibratePools(rate, pgs *promMatrix, poolClass map[string]string, minRate,
 	active := map[key]float64{}
 	for _, s := range pgs.Data.Result {
 		for _, v := range s.Values {
-			n, _ := strconv.ParseFloat(fmt.Sprint(v[1]), 64)
-			if n >= 1 {
+			n, err := strconv.ParseFloat(fmt.Sprint(v[1]), 64)
+			if err == nil && n >= 1 && !math.IsInf(n, 0) {
 				active[key{s.Metric["pool_id"], fmt.Sprint(v[0])}] = n
 			}
 		}
@@ -265,7 +266,7 @@ func CalibratePools(rate, pgs *promMatrix, poolClass map[string]string, minRate,
 		for _, v := range s.Values {
 			bps, err := strconv.ParseFloat(fmt.Sprint(v[1]), 64)
 			n := active[key{pool, fmt.Sprint(v[0])}]
-			if err != nil || n == 0 || bps/scale < minRate {
+			if err != nil || n == 0 || bps <= 0 || math.IsNaN(bps) || math.IsInf(bps, 0) || bps/scale < minRate {
 				continue
 			}
 			samples[class] = append(samples[class], bps/scale/n)
@@ -358,15 +359,18 @@ func cmdCalibrate(args []string) error {
 	prom := fs.String("prometheus", "", "адрес Prometheus, например http://prometheus:9090")
 	since := fs.String("since", "30d", "глубина истории: 30d, 72h")
 	stepF := fs.Duration("step", 5*time.Minute, "шаг выборки и окно rate()")
-	selector := fs.String("selector", "", "доп. матчеры меток, например cluster=\"prod-s3\"")
-	metric := fs.String("metric", "ceph_osd_recovery_bytes", "счётчик байт recovery на OSD (ceph-mgr prometheus)")
-	backfills := fs.Int("backfills", 1, "osd_max_backfills, действовавший в этот период")
-	pct := fs.Int("percentile", 75, "какой перцентиль скорости занятого OSD брать в модель")
+	selector := fs.String("selector", "", "доп. матчеры меток, например cluster=\"demo\"")
+	metric := fs.String("metric", "ceph_osd_recovery_bytes", "только -source osd: счётчик байт recovery на OSD")
+	backfills := fs.Int("backfills", 1, "только -source osd: osd_max_backfills, действовавший в этот период")
+	pct := fs.Int("percentile", 75, "перцентиль скорости одной активной PG (для -source osd используется скорость занятого OSD)")
 	minMBps := fs.Float64("min-mbps", 1, "ниже - OSD или пул считается не занятым recovery")
-	source := fs.String("source", "auto", "auto | osd (ceph_osd_recovery_bytes из ceph-exporter) | pool (метрики пулов из mgr)")
+	source := fs.String("source", "pool", "pool или auto (по активным PG) | osd (по OSD с делением на -backfills)")
 	fs.Parse(args)
 	if *snap == "" || *prom == "" {
 		return fmt.Errorf("нужны -snap и -prometheus")
+	}
+	if *source != "pool" && *source != "auto" && *source != "osd" {
+		return fmt.Errorf("-source: ожидается pool, auto или osd")
 	}
 	if *backfills < 1 || *pct < 1 || *pct > 99 {
 		return fmt.Errorf("-backfills ≥ 1, -percentile 1..99")
@@ -391,24 +395,21 @@ func cmdCalibrate(args []string) error {
 	cal := Calibration{Source: *prom, Since: start.Format(time.RFC3339), Until: end.Format(time.RFC3339), Step: step.String(), Percentile: *pct}
 	var stats map[string]ClassStat
 	var slots map[string]float64
-	var osdErr error
-
-	if *source == "auto" || *source == "osd" {
+	if *source == "osd" {
 		query := fmt.Sprintf(`rate(%s%s[%ds]) * on(ceph_daemon) group_left(device_class) max by (ceph_daemon, device_class) (ceph_osd_metadata%s)`,
 			*metric, sel, int(step.Seconds()), sel)
 		m, err := promQueryRange(client, *prom, token, query, start, end, step)
-		switch {
-		case err != nil:
-			osdErr = err
-		case len(m.Data.Result) == 0:
-			osdErr = fmt.Errorf("нет рядов %s: ceph-exporter не собирается этим Prometheus?", *metric)
-		default:
-			stats, slots, osdErr = Calibrate(m, *minMBps, *pct, *backfills)
-			cal.Method, cal.HistoryBackfills = "osd", *backfills
+		if err != nil {
+			return err
 		}
-		if osdErr != nil && *source == "osd" {
-			return osdErr
+		if len(m.Data.Result) == 0 {
+			return fmt.Errorf("нет рядов %s: проверьте сбор ceph-exporter", *metric)
 		}
+		stats, slots, err = Calibrate(m, *minMBps, *pct, *backfills)
+		if err != nil {
+			return err
+		}
+		cal.Method, cal.HistoryBackfills = "osd", *backfills
 	}
 	classes, err := poolClasses(*snap)
 	if err != nil {
@@ -426,9 +427,9 @@ func cmdCalibrate(args []string) error {
 		}
 		return m, err
 	}
-	if slots == nil {
-		if osdErr != nil {
-			fmt.Fprintf(os.Stderr, "per-OSD метрика не подошла (%v), считаю по пулам\n", osdErr)
+	if *source != "osd" {
+		if len(pgs.Data.Result) == 0 {
+			return fmt.Errorf("нет данных об активных PG: проверьте ceph_pg_backfilling, ceph_pg_recovering и -selector")
 		}
 		rate, err := poolRate("ceph_pool_recovering_bytes_per_sec")
 		if err != nil {
@@ -446,7 +447,7 @@ func cmdCalibrate(args []string) error {
 			class = "hdd"
 		}
 		for _, v := range sr.Values {
-			if n, _ := strconv.ParseFloat(fmt.Sprint(v[1]), 64); n >= 1 {
+			if n, err := strconv.ParseFloat(fmt.Sprint(v[1]), 64); err == nil && n >= 1 && !math.IsInf(n, 0) {
 				if active[class] == nil {
 					active[class] = map[string]bool{}
 				}

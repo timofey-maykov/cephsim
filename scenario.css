@@ -1,0 +1,122 @@
+:root {
+  color-scheme: light;
+  --bg:#f3f5f8; --card:#fff; --fg:#162337; --mut:#56677a; --line:#dce2ea;
+  --info:#2559c6; --ok:#0a7159; --okbg:#e8f5ef; --warn:#9b510c; --warnbg:#fff3df;
+  --bad:#b42c35; --badbg:#ffedef; --f0:#6894db; --f1:#ac741a; --f2:#c45726; --f3:#b42c35;
+}
+body {background:var(--card); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; font-variant-numeric:tabular-nums}
+header {background:#132239; color:white}
+.rail,main {width:min(1190px,92%);max-width:none;margin:auto;padding:0}
+.rail,.rail strong,.rail button,.intro,nav,.badge {display:flex;align-items:center}
+.rail {height:58px;gap:20px}
+.rail strong {gap:10px;font-size:20px;letter-spacing:-.7px}
+.rail strong svg {color:#8cb5ff}
+.clusterid {border-left:1px solid #465369;padding-left:20px;font-weight:600}
+.stamp {margin-left:auto;color:#ced7e5;font-size:13px}
+.rail button {gap:7px;background:transparent;color:white;border:1px solid #59677b;padding:6px 12px;font-size:13px}
+.rail button:hover {background:#293e60}
+.intro {justify-content:space-between;gap:14px;flex-wrap:wrap;margin:32px 0 18px}
+h1 {font-size:clamp(27px,3vw,36px);font-weight:650;letter-spacing:-1.1px;line-height:1.18;overflow-wrap:anywhere}
+h2 {font-size:19px;letter-spacing:-.45px;font-weight:620}
+.sub,.caption,.change {color:var(--mut);margin:7px 0 0;white-space:pre-wrap}
+.sub {font:13px/1.6 ui-monospace,Menlo,monospace}
+.card {border:0;border-radius:0;padding:26px 0;margin:0;border-bottom:1px solid var(--line)}
+.card.verdict {background:none;border:none;padding:0}
+.badge {font-size:14px;gap:9px;font-weight:550;white-space:normal}
+.badge:before {content:"";width:8px;height:8px;border-radius:50%;background:currentColor;flex:none}
+.reasons {margin-bottom:18px}
+nav {gap:28px;position:sticky;top:0;z-index:3;background:white;border-bottom:1px solid var(--line);overflow:auto}
+nav a {text-decoration:none;color:var(--mut);padding:12px 0;font-weight:520;border-bottom:2px solid transparent;white-space:nowrap}
+nav a.selected,nav a:hover {color:var(--info);border-color:currentColor}
+[id] {scroll-margin-top:48px}
+.kpis {gap:0;border-bottom:1px solid var(--line);padding:25px 0}
+.kpi {padding:0 clamp(12px,2.1vw,32px);border:0;border-radius:0;min-width:0}
+.kpi:first-child {padding-left:0}
+.kpi+.kpi {border-left:1px solid var(--line)}
+.kpi .v {font-size:clamp(26px,2.6vw,35px);font-weight:580;line-height:1.32;letter-spacing:-1px;margin:4px 0}
+.kpi:first-child .v {color:var(--info)}
+.kpi.warn .v {color:var(--warn)}
+.kpi.bad .v {color:var(--bad)}
+.kpi .l {font-size:14px;font-weight:500}
+.kpi .n {overflow-wrap:anywhere}
+.plots {display:grid;grid-template-columns:1.5fr 1fr;padding:26px 0 20px}
+.plots .card {padding:0;border:0;min-width:0}
+.plots h2 {margin:0}
+.plots #progress {padding-right:30px}
+.plots .rank {padding-left:30px;border-left:1px solid var(--line)}
+.caption {font-size:13px;margin:3px 0 20px}
+.chart .ax {font-size:12px}
+.grid {stroke-dasharray:3 3}
+.area {fill-opacity:.09}
+.line {stroke-width:2.4}
+.mark {stroke:var(--info)}
+.sample {fill:transparent}
+.sample:hover {fill:var(--info);stroke:white;stroke-width:2;cursor:crosshair}
+.transfer {display:grid;grid-template-columns:68px 48px 1fr 86px;align-items:center;gap:10px;font-size:13px;padding:10px 0}
+.transfer b {font:13px ui-monospace,Menlo,monospace}
+.transfer span {color:var(--mut)}
+.transfer strong {text-align:right;font-weight:550}
+meter {appearance:none;border:none;height:8px;width:100%;background:#edf1f7;border-radius:2px}
+meter::-webkit-meter-bar {background:#edf1f7;border:none;border-radius:2px;height:8px}
+meter::-webkit-meter-optimum-value {background:var(--info);border-radius:2px}
+meter::-moz-meter-bar {background:var(--info)}
+.explain {margin:0;background:var(--bg);padding:14px 18px;color:#42516a;line-height:1.65;border-left:3px solid var(--info)}
+#fill {border-bottom:1px solid var(--line)}
+#fill .before {stroke-opacity:.8}
+#fill .bar:hover {fill:var(--fg)}
+th,td {padding:10px 12px;white-space:nowrap}
+th {background:var(--bg);font-weight:550}
+tbody tr:hover {background:#f4f7fc}
+.note {margin-top:12px;line-height:1.6}
+.tree .box {border-radius:4px}
+.chip {border-radius:3px}
+.chip.okf {background:var(--bg);border-color:var(--line)}
+.chips .chip {padding:7px 10px}
+.chip small {margin-top:4px;color:inherit}
+footer.card {padding-bottom:44px;font-size:13px}
+footer b {font-size:16px;color:var(--fg)}
+@media(max-width:960px) {
+ .plots {display:block}
+ .plots #progress {padding:0}
+ .plots .rank {border:0;padding:24px 0 0}
+ .kpis {grid-template-columns:repeat(2,minmax(0,1fr));row-gap:20px}
+ .kpi:nth-child(odd) {border:0;padding-left:0}
+ .kpi:nth-child(even) {padding-right:0}
+}
+@media(max-width:640px) {
+ .rail {gap:10px;height:52px}
+ .rail strong {font-size:17px}
+ .rail button {display:none}
+ .clusterid {padding-left:10px}
+ .stamp {font-size:11px;text-align:right;max-width:110px}
+ .intro {margin:20px 0 8px;gap:8px}
+ .sub {font-size:11px;white-space:normal}
+ nav {gap:20px;font-size:13px}
+ .kpi .v {font-size:23px}
+ .kpi .l,.kpi .n {font-size:12px}
+ .transfer {gap:5px;grid-template-columns:62px 45px 1fr 79px}
+ .card {padding:20px 0}
+ #fill,#schedule {overflow:auto}
+ #fill svg,#schedule svg {min-width:700px}
+ .ax {font-size:16px!important}
+ .tree .box {padding:5px;min-width:0;overflow-wrap:anywhere}
+}
+@media print {
+ nav,.rail button,.cmd button {display:none}
+ header,.stamp,.rail strong svg {background:white;color:var(--fg)}
+ main,.rail {width:100%}
+ .card,.kpis,tr,svg {break-inside:avoid}
+ * {print-color-adjust:exact}
+ .tw {overflow:visible}
+ td,th {white-space:normal;font-size:10px;padding:4px}
+}
+#disks {margin-top:18px}
+#disks summary {font-weight:550}
+.filters {display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin:16px 0}
+.filters input[type=search] {padding:8px 10px;border:1px solid #bdc9db;border-radius:4px;font:inherit}
+.filters output {color:var(--mut);margin-left:auto}
+#disks .tw {max-height:420px}
+#disks th {position:sticky;top:0}
+@media(min-width:961px) and (max-width:1100px) {
+ .transfer {grid-template-columns:60px 45px 1fr 76px;gap:6px}
+}

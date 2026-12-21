@@ -1,21 +1,23 @@
 # Разработка
 
-Go 1.22, один модуль `cephsim`, без внешних зависимостей. Около 5 500 строк.
+Для сборки и тестов нужен Go 1.22 или новее. Внешних зависимостей у модуля нет.
 
 ## Устройство кода
 
 | Файл | Что |
 |------|-----|
-| `main.go` | CLI: `collect`, `verify`, `calibrate`, `simulate`, разбор флагов, сбор `meta.json` и mClock |
+| `main.go` | CLI: `collect`, `verify`, `calibrate`, `simulate`, `report`, `eta`, разбор флагов, сбор `meta.json` и mClock |
 | `snapshot.go` | загрузка снимка: пулы, дерево, `osd df`, `pg ls`, профили EC, `meta.json` |
 | `placement.go` | логика OSDMap поверх CRUSH: pps, reweight, up/exists, `pg_upmap`, `pg_upmap_items`, `MapAll` |
 | `change.go` | подготовка состояния «после» по сценарию: разбор `-add` и `-new-rule`, `expand`, смена правила и `pg_num`, доли раскола PG (`splitShares`) |
 | `sim.go` | `Analyze` (доступность, переезд, заполненность, PG на OSD), `recoveryTime`, `Finalize`, вердикт (`assess`), план, `Variants` |
+| `rebalance.go` | подбор переносов по заполнению OSD, проверка доменов через `LeafDomains` |
+| `eta.go` | объём recovery с начала работ и прогноз по последнему окну |
 | `rolling.go` | расписание обслуживания: партии, блокирующие хосты, отчёт `PrintRolling`, общий вывод вердикта |
 | `mclock.go` | профили mClock, доля клиентов и recovery |
 | `calibrate.go` | запросы к Prometheus, калибровка слота по OSD и по пулам, предел объектов, клиентская нагрузка |
 | `report.go` | текстовый отчёт |
-| `html.go` | HTML-отчёты: шаблоны сценария и карты рисков, дерево кластера, SVG-графики заполненности, хода переезда и расписания |
+| `html.go`, `scenario.css` | HTML-отчёты: шаблоны сценария и карты рисков, дерево кластера, SVG-графики заполненности, хода переезда и расписания |
 | `cluster.go` | карта рисков: отказ, обслуживание и «сейчас» для каждого домена, запас по месту, пулы, главные риски |
 | `osdmaptool.go` | обёртка над `osdmaptool` и `crushtool` (локально или в docker), разбор вывода; нужна только `verify` |
 | `crush/crush.go` | порт `mapper.c`: straw2, `crush_ln`, firstn, indep, `do_rule`, choose_args, `SetItemWeight` |
@@ -37,14 +39,14 @@ report:  BuildCluster → для каждого домена Analyze(maintenance
          раскладка снимка считается один раз (Snapshot.baseMapping)
 ```
 
-Источник истины для портов - исходники Ceph, github.com/ceph/ceph (`src/crush/mapper.c`, `src/crush/CrushWrapper.cc`, `src/osd/OSDMap.cc`, `src/common/mclock_common.h`). Правки в портах сверяйте с ними и проверяйте `verify-crush.sh`.
+Поведение CRUSH и OSDMap сверяем с исходниками Ceph в github.com/ceph/ceph (`src/crush/mapper.c`, `src/crush/CrushWrapper.cc`, `src/osd/OSDMap.cc`, `src/common/mclock_common.h`). Правки в портах сверяйте с ними и проверяйте `verify-crush.sh`.
 
 ## Тесты
 
 ```bash
 go test ./...                                                  # юнит-тесты, секунды
 CEPH_IMAGE=quay.io/ceph/ceph:v20 ./testdata/verify-crush.sh    # порт CRUSH против crushtool, ~2 мин, нужен docker
-./cephsim verify -snap snap-prod                               # раскладка реального снимка против osdmaptool и pg ls
+./cephsim verify -snap "$SNAP"                               # раскладка реального снимка против osdmaptool и pg ls
 ```
 
 | Тест | Что проверяет |
@@ -58,14 +60,15 @@ CEPH_IMAGE=quay.io/ceph/ceph:v20 ./testdata/verify-crush.sh    # порт CRUSH 
 | `TestPGNumKeepsBytes` | pgnum: PG на OSD почти удваиваются, переезд не больше трёх копий |
 | `TestRollingBatchesByRack` | rolling: при failure domain rack - партии по стойкам, `-parallel` |
 | `TestMSRRuleSpec` | разбор `-new-rule msr`, запрет MSR для replicated |
-| `TestCalibrate*`, `TestPoolClasses` | калибровка по фейковому Prometheus, по пулам, классы пулов по CRUSH-правилам |
+| `TestBalanceMapping`, `TestMeasureETA` | раскладка после балансировки, объём переноса, паузы и пропуски в метриках |
+| `TestCalibrationSource`, `TestCalibrate*`, `TestPoolClasses` | калибровка на тестовом HTTP-сервере, по пулам, классы пулов по CRUSH-правилам |
 | `TestObjectLimitDominates` | предел по объектам перекрывает байтовый |
 | `TestClientCapProfiles`, `TestMClockLimitsSmallObjectsOnHDD` | доли mClock по профилям, цена мелких объектов на HDD |
 | `TestRebuildShadowsIdentity` | перестройка теневых деревьев на неизменённой карте даёт ту же карту |
 | `TestHTMLReports` | HTML-отчёт собирается для каждого сценария и для rolling, со всеми разделами |
 | `TestClusterReport` | карта рисков на синтетике: потерю хоста кластер переживает, стойки - нет; 12 партий; все разделы HTML |
 
-Тесты, которым нужен `testdata/snap-synthetic`, пропускаются, если снимка нет. `testdata/crush-classes.json` - синтетическая карта с классами hdd и ssd (собрана crushtool v20) для проверки теневых деревьев.
+Для тестов используйте `testdata/snap-synthetic`. Снимки рабочих кластеров, отчёты и калибровку храните за пределами репозитория. `testdata/crush-classes.json` - синтетическая карта с классами hdd и ssd (собрана crushtool v20) для проверки теневых деревьев.
 
 ## Фикстуры
 

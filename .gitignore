@@ -1,6 +1,40 @@
-# бинарник
 /cephsim
-# снимки реальных кластеров: топология, имена хостов и пулов - не для публикации
-/snap-*/
 *.DS_Store
 .tmp*/
+
+# Снимки, калибровка и локальные отчёты
+snap/
+snap-*/
+*.html
+*.json
+*.bin
+*.jsonl
+*.csv
+*.log
+*.har
+*.yaml
+*.yml
+.env
+.env.*
+!/.github/**/*.yml
+!/.github/**/*.yaml
+!/testdata/snap-synthetic/
+!/testdata/snap-synthetic/crush.json
+!/testdata/snap-synthetic/ec_profiles.json
+!/testdata/snap-synthetic/meta.json
+!/testdata/snap-synthetic/osd_df.json
+!/testdata/snap-synthetic/osd_dump.json
+!/testdata/snap-synthetic/osd_tree.json
+!/testdata/snap-synthetic/pg_ls.json
+!/testdata/snap-synthetic/status.json
+!/testdata/snap-synthetic/osdmap.bin
+!/testdata/crush-classes.json
+
+# Только готовые примеры на синтетике
+!/reports/cluster.html
+!/reports/drain-host-03.html
+!/reports/expand.html
+!/reports/failure-rack1.html
+!/reports/maintenance-host-02.html
+!/reports/pgnum.html
+!/reports/rolling.html
