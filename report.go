@@ -95,6 +95,9 @@ func actionTitle(sc Scenario) string {
 		}
 		return fmt.Sprintf("обслуживание %s, %s, окно %s", t, mode, dur(sc.Window))
 	case ActRebalance:
+		if sc.BalancerPlan != "" {
+			return "балансировка по плану Ceph Balancer"
+		}
 		if sc.Pool != "" {
 			return "балансировка OSD, пул " + sc.Pool
 		}
@@ -155,6 +158,9 @@ func PrintReport(w io.Writer, s *Snapshot, r *Result, color bool) {
 	}
 
 	how := map[string]string{ActRebalance: "переносы PG по заполненности", ActDrain: "CRUSH-вес 0", ActExpand: "новые бакеты и OSD, вес = размер в TiB", ActRule: "новое правило пула", ActPGNum: "новый pg_num и pgp_num"}[sc.Action]
+	if sc.BalancerPlan != "" {
+		how = "pg_upmap_items из плана"
+	}
 	if how == "" {
 		how = "out и down, reweight 0"
 	}
@@ -182,6 +188,8 @@ func PrintReport(w io.Writer, s *Snapshot, r *Result, color bool) {
 			}
 			by := "упирается в байты"
 			switch b.Limit {
+			case "omap":
+				by = "упирается в скорость обработки ключей OMAP"
 			case "objects":
 				by = "упирается в число объектов"
 			case "mclock":
@@ -190,6 +198,15 @@ func PrintReport(w io.Writer, s *Snapshot, r *Result, color bool) {
 			}
 			p("  %sузкое место %s (%s): приём %s / %s об., отдача %s / %s об. при %s - %s%s\n", c.dim, osdName(b.ID), b.Host,
 				bytesH(b.In), objsH(b.InObj), bytesH(b.Out), objsH(b.OutObj), limit, by, c.reset)
+		}
+	}
+	if b := r.Rebalance; b != nil && len(b.Moves) > 0 {
+		for _, line := range omapLines(b) {
+			p("  %s\n", line)
+		}
+		p("  %-12s %-12s %-12s %14s %14s %14s\n", "PG", "откуда", "куда", "данные", "OMAP", "объекты")
+		for _, m := range b.Moves {
+			p("  %-12s %-12s %-12s %14s %14s %14s\n", m.PG, osdName(m.From), osdName(m.To), bytesH(m.Bytes), bytesH(m.OMAPBytes), num(int(m.Objects)))
 		}
 	}
 	p("  макс. OSD          %s → %s  (%s, %s)\n", pct(r.MaxBefore.Before), pct(r.Max.After), osdName(r.Max.ID), r.Max.Host)

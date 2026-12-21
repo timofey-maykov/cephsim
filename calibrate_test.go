@@ -134,6 +134,8 @@ func TestCalibrationSource(t *testing.T) {
 					}
 					labels = map[string]string{"device_class": "hdd", "ceph_daemon": "osd.0"}
 					value = "100e6"
+				case strings.Contains(q, "ceph_pool_recovering_keys_per_sec"):
+					value = "1250"
 				case strings.Contains(q, "ceph_pg_backfilling") && strings.Contains(q, "ceph_pg_recovering"):
 					if !tc.missing {
 						value = "4"
@@ -168,6 +170,9 @@ func TestCalibrationSource(t *testing.T) {
 			cal, err := LoadCalibration(dir)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if cal.OMAP["1"].Used != 1250 {
+				t.Fatal(cal.OMAP)
 			}
 			if tc.source == "osd" {
 				if cal.Method != "osd" || cal.HistoryBackfills != 10 || cal.SlotMBps["hdd"] != 10 {

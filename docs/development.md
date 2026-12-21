@@ -11,6 +11,8 @@
 | `placement.go` | логика OSDMap поверх CRUSH: pps, reweight, up/exists, `pg_upmap`, `pg_upmap_items`, `MapAll` |
 | `change.go` | подготовка состояния «после» по сценарию: разбор `-add` и `-new-rule`, `expand`, смена правила и `pg_num`, доли раскола PG (`splitShares`) |
 | `sim.go` | `Analyze` (доступность, переезд, заполненность, PG на OSD), `recoveryTime`, `Finalize`, вердикт (`assess`), план, `Variants` |
+| `omap.go` | калибровка по ключам OMAP на активную PG для каждого пула |
+| `balancer_plan.go` | разбор `ceph balancer dump`, проверка замен PG и расчёт очереди backfill |
 | `rebalance.go` | подбор переносов по заполнению OSD, проверка доменов через `LeafDomains` |
 | `eta.go` | объём recovery с начала работ и прогноз по последнему окну |
 | `rolling.go` | расписание обслуживания: партии, блокирующие хосты, отчёт `PrintRolling`, общий вывод вердикта |

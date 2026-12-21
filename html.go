@@ -39,6 +39,7 @@ type transferRow struct {
 }
 
 type htmlData struct {
+	PlanMoves                  []planMove
 	Cluster, Snapshot, Heading string
 	Transfers                  []transferRow
 	Disks                      []OSDProj
@@ -278,8 +279,11 @@ func curveSVG(curve [][2]float64) template.HTML {
 		fmt.Fprintf(&b, `<line x1="%.0f" x2="%.0f" y1="%.1f" y2="%.1f" class="grid"/><text x="%.0f" y="%.1f" class="ax" text-anchor="end">%.0f%%</text>`, L, W-10, y(v), y(v), L-6, y(v)+4, v*100)
 	}
 	step := niceStep(T * 2)
+	if T < 1 {
+		step = max(1.0/60, math.Ceil(T*60/5)/60)
+	}
 	for h := 0.0; h <= T+1e-9; h += step {
-		fmt.Fprintf(&b, `<text x="%.1f" y="%.0f" class="ax" text-anchor="middle">%s</text>`, x(h), H-8, hoursLabel(h))
+		fmt.Fprintf(&b, `<text x="%.1f" y="%.0f" class="ax" text-anchor="middle">%s</text>`, min(x(h), W-26), H-8, hoursLabel(h))
 	}
 	var pts []string
 	for _, p := range curve {
@@ -338,7 +342,7 @@ func ganttSVG(r *RollingResult) template.HTML {
 	fmt.Fprintf(&b, `<svg viewBox="0 0 %.0f %.0f" class="chart" role="img" aria-label="расписание партий">`, W, H)
 	step := niceStep(T)
 	for h := 0.0; h <= T+1e-9; h += step {
-		fmt.Fprintf(&b, `<line x1="%.1f" x2="%.1f" y1="4" y2="%.0f" class="grid"/><text x="%.1f" y="%.0f" class="ax" text-anchor="middle">%s</text>`, x(h), x(h), H-B, x(h), H-8, hoursLabel(h))
+		fmt.Fprintf(&b, `<line x1="%.1f" x2="%.1f" y1="4" y2="%.0f" class="grid"/><text x="%.1f" y="%.0f" class="ax" text-anchor="middle">%s</text>`, x(h), x(h), H-B, min(x(h), W-26), H-8, hoursLabel(h))
 	}
 	for i, bt := range r.Batches {
 		yy := 6 + float64(i)*RowH
@@ -397,11 +401,17 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 		if sc.Pool != "" {
 			d.Heading += " · " + sc.Pool
 		}
-		if r.Rebalance != nil {
+		if r.Rebalance != nil && r.Rebalance.PlanEpoch > 0 {
+			d.Heading = "Балансировка по плану Ceph Balancer"
+			d.PlanMoves = r.Rebalance.Moves
+			d.Source = append(d.Source, omapLines(r.Rebalance)...)
+		} else if r.Rebalance != nil {
 			b := r.Rebalance
 			d.Notes = append(d.Notes, fmt.Sprintf("Заполнение OSD до работ от %s до %s, после от %s до %s. Порог переноса %.1f п.п.", pct1(b.Before[0]), pct1(b.Before[1]), pct1(b.After[0]), pct1(b.After[1]), sc.GapPP))
 		}
-		d.Change = ""
+		if sc.BalancerPlan == "" {
+			d.Change = ""
+		}
 		if r.Verdict == LevelOK {
 			d.VerdictText = "Доступность сохраняется"
 		}
@@ -444,7 +454,7 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 		lvl(r.Max.After >= r.Ratios[1], r.Max.After >= r.Ratios[0])})
 
 	if b := r.Bottleneck; b != nil && r.Remapped {
-		why := map[string]string{"bytes": "в скорость по байтам", "objects": "в число объектов (мелкие объекты)", "mclock": "в ёмкость mClock, которую оставляют клиенты"}[b.Limit]
+		why := map[string]string{"omap": "в скорость обработки ключей OMAP", "bytes": "в скорость по байтам", "objects": "в число объектов (мелкие объекты)", "mclock": "в ёмкость mClock, которую оставляют клиенты"}[b.Limit]
 		d.Bottleneck = fmt.Sprintf("Дольше всех работает %s на %s: принимает %s (%s объектов), отдаёт %s. Время упирается %s.",
 			osdName(b.ID), b.Host, bytesH(b.In), objsH(b.InObj), bytesH(b.Out), why)
 	}
@@ -493,7 +503,13 @@ func reportData(s *Snapshot, r *Result) *htmlData {
 		d.CurveNote = "В расчёте скорость каждого OSD постоянна."
 		if sc.Action == ActRebalance {
 			d.CurveNote = "Ceph Balancer может выбрать другие PG. Прогноз дан для выравнивания по объёму данных."
-			if b := r.Bottleneck; b != nil && b.Limit == "bytes" && sc.SlotMBps[b.Class] > 0 {
+			if sc.BalancerPlan != "" {
+				d.CurveNote = strings.Join(omapLines(r.Rebalance), " ") + " Ожидание peering в расчёт не входит."
+				if b := r.Bottleneck; b != nil && b.Limit == "objects" {
+					d.Bottleneck = fmt.Sprintf("Длительность зависит от скорости обработки объектов. В модели %.1f об/с на слот.", sc.SlotOps[b.Class])
+				}
+			}
+			if b := r.Bottleneck; sc.BalancerPlan == "" && b != nil && b.Limit == "bytes" && sc.SlotMBps[b.Class] > 0 {
 				dir := "принимает"
 				if b.Out > b.In {
 					dir = "отдаёт"
@@ -580,7 +596,7 @@ func rollingData(s *Snapshot, r *RollingResult) *htmlData {
 
 func WriteHTML(w io.Writer, d *htmlData) error {
 	t := template.Must(template.New("r").Funcs(template.FuncMap{
-		"pct": pct1, "num": num, "bytes": bytesH, "dur": dur, "lvl": func(l Level) string { return levelName[l] }, "add": func(a, b int) int { return a + b }, "css": func() template.CSS { return template.CSS(htmlCSS + scenarioCSS) },
+		"count64": func(n int64) string { return num(int(n)) }, "pct": pct1, "num": num, "bytes": bytesH, "dur": dur, "lvl": func(l Level) string { return levelName[l] }, "add": func(a, b int) int { return a + b }, "css": func() template.CSS { return template.CSS(htmlCSS + scenarioCSS) },
 	}).Parse(htmlTemplate))
 	return t.Execute(w, d)
 }
@@ -601,7 +617,7 @@ const htmlTemplate = `<!doctype html>
 <section class="card verdict {{.Verdict}}"><div class="badge">{{.VerdictText}}</div></section></div>
 {{if .Change}}<p class="change">{{.Change}}</p>{{end}}
 {{if .Reasons}}<ul class="reasons">{{range .Reasons}}<li class="{{lvl .Level}}">{{.Text}}</li>{{end}}</ul>{{end}}
-<nav><a href="#overview">Обзор</a>{{if .FillSVG}}<a href="#fill">OSD</a>{{end}}{{if .Pools}}<a href="#pools">Пулы</a>{{end}}{{if .Tree}}<a href="#cluster">Топология</a>{{end}}{{if .Plan}}<a href="#plan">План</a>{{end}}<a href="#sources">Источники</a></nav>
+<nav><a href="#overview">Обзор</a>{{if .PlanMoves}}<a href="#moves">Переносы PG</a>{{end}}{{if .FillSVG}}<a href="#fill">OSD</a>{{end}}{{if .Pools}}<a href="#pools">Пулы</a>{{end}}{{if .Tree}}<a href="#cluster">Топология</a>{{end}}{{if .Plan}}<a href="#plan">План</a>{{end}}<a href="#sources">Источники</a></nav>
 <div id="overview"></div>
 <div class="kpis">{{range .KPIs}}<div class="kpi {{.Level}}"><div class="l">{{.Label}}</div><div class="v">{{.Value}}</div><div class="n">{{.Note}}</div></div>{{end}}</div>
 
@@ -618,6 +634,10 @@ const htmlTemplate = `<!doctype html>
 {{if .Transfers}}<section class="card rank"><h2>Нагрузка на OSD</h2><div class="caption">Крупнейшие переносы по объёму приёма или отдачи</div>
 {{range .Transfers}}<div class="transfer" title="{{.Host}}"><b>{{.Name}}</b><span>{{.Direction}}</span><meter min="0" max="100" value="{{.Width}}"></meter><strong>{{.Volume}}</strong></div>{{end}}</section>{{end}}</div>
 <p class="explain">{{.Bottleneck}} {{.CurveNote}}</p>{{else if .Bottleneck}}<section class="card"><h2>Узкое место</h2><p>{{.Bottleneck}}</p></section>{{end}}
+{{if .PlanMoves}}<section class="card" id="moves"><h2>Переносы PG</h2><div class="tw"><table><thead>
+<tr><th>PG</th><th>Откуда</th><th>Куда</th><th class="r">Данные</th><th class="r">OMAP</th><th class="r">Ключи OMAP</th><th class="r">Объекты</th></tr></thead><tbody>
+{{range .PlanMoves}}<tr><td>{{.PG}}</td><td>osd.{{.From}}</td><td>osd.{{.To}}</td><td class="r">{{bytes .Bytes}}</td><td class="r">{{bytes .OMAPBytes}}</td><td class="r">{{count64 .OMAPKeys}}</td><td class="r">{{count64 .Objects}}</td></tr>{{end}}
+</tbody></table></div></section>{{end}}
 {{if .FillSVG}}<section class="card" id="fill"><h2>Заполненность OSD</h2><div class="tw">{{.FillSVG}}</div><p class="note">{{.FillNote}}</p>
 {{if .Disks}}<details id="disks"><summary>Данные по каждому OSD ({{len .Disks}})</summary>
 <div class="filters"><input type="search" aria-label="Поиск по OSD или хосту" placeholder="OSD или имя хоста"><label><input type="checkbox"> Только с переносами</label><output></output></div>

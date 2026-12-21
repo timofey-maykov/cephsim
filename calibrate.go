@@ -31,6 +31,9 @@ type ClassStat struct {
 // pool: ceph_pool_recovering_bytes_per_sec / (ceph_pg_backfilling + ceph_pg_recovering) - скорость
 // одной PG в recovery напрямую; не зависит от osd_max_backfills и годится для mClock.
 type Calibration struct {
+	OMAP             map[string]OMAPRate  `json:"omap_by_pool,omitempty"`
+	OMAPWindow       string               `json:"omap_history,omitempty"`
+	OMAPStep         string               `json:"omap_step,omitempty"`
 	Method           string               `json:"method"` // osd: per-OSD счётчик ceph-exporter; pool: скорость пула / PG в recovery
 	Source           string               `json:"source"`
 	Since            string               `json:"since"`
@@ -151,9 +154,10 @@ func LoadCalibration(dir string) (*Calibration, error) {
 }
 
 type promMatrix struct {
-	Status string `json:"status"`
-	Error  string `json:"error"`
-	Data   struct {
+	Partial bool   `json:"isPartial"`
+	Status  string `json:"status"`
+	Error   string `json:"error"`
+	Data    struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
 			Metric map[string]string `json:"metric"`
@@ -358,6 +362,7 @@ func cmdCalibrate(args []string) error {
 	snap := fs.String("snap", "", "каталог снимка: туда пишется calibration.json")
 	prom := fs.String("prometheus", "", "адрес Prometheus, например http://prometheus:9090")
 	since := fs.String("since", "30d", "глубина истории: 30d, 72h")
+	omapSince := fs.String("omap-since", "", "глубина истории OMAP по пулам, по умолчанию как -since")
 	stepF := fs.Duration("step", 5*time.Minute, "шаг выборки и окно rate()")
 	selector := fs.String("selector", "", "доп. матчеры меток, например cluster=\"demo\"")
 	metric := fs.String("metric", "ceph_osd_recovery_bytes", "только -source osd: счётчик байт recovery на OSD")
@@ -378,6 +383,16 @@ func cmdCalibrate(args []string) error {
 	dur, err := parseSince(*since)
 	if err != nil {
 		return fmt.Errorf("-since: %w", err)
+	}
+	if *stepF < time.Second || *stepF%time.Second != 0 || dur < *stepF {
+		return fmt.Errorf("-step задаётся целыми секундами от 1с до -since")
+	}
+	if *omapSince == "" {
+		*omapSince = *since
+	}
+	omapDur, err := parseSince(*omapSince)
+	if err != nil || omapDur < *stepF {
+		return fmt.Errorf("-omap-since должен быть не короче -step")
 	}
 	end := time.Now()
 	start := end.Add(-dur)
@@ -476,6 +491,15 @@ func cmdCalibrate(args []string) error {
 	} else if cal.ObjClasses, cal.SlotOps, err = CalibratePools(objRate, pgs, classes, 1, 1, *pct); err != nil {
 		fmt.Fprintf(os.Stderr, "предел по объектам не откалиброван: %v\n", err)
 	}
+	cal.OMAPWindow, cal.OMAPStep = *omapSince, stepF.String()
+	rates, omapErr := calibrateOMAP(client, *prom, token, sel, end, omapDur, *stepF, *pct, classes)
+	if omapErr != nil {
+		fmt.Fprintf(os.Stderr, "OMAP без калибровки: %v\n", omapErr)
+	} else if len(rates) == 0 {
+		fmt.Fprintf(os.Stderr, "За %s нет замеров OMAP при активном recovery. Проверьте ceph_pool_recovering_keys_per_sec или увеличьте -omap-since.\n", *omapSince)
+	} else {
+		cal.OMAP = rates
+	}
 	cal.Classes, cal.SlotMBps = stats, slots
 	b, _ := json.MarshalIndent(cal, "", "  ")
 	if err := os.WriteFile(filepath.Join(*snap, fCalibration), b, 0o644); err != nil {
@@ -497,6 +521,10 @@ func cmdCalibrate(args []string) error {
 			st := cal.ObjClasses[c]
 			fmt.Printf("  %-6s %8d %6d %10.1f %10.1f %14.1f\n", c, st.Samples, st.OSDs, st.P50MBps, st.P90MBps, cal.SlotOps[c])
 		}
+	}
+	for _, id := range sortedKeys(cal.OMAP) {
+		v := cal.OMAP[id]
+		fmt.Printf("  OMAP pool_id=%s за %s: %d замеров, p25 %.1f, p50 %.1f, p90 %.1f, p%d %.1f ключей/с на активную PG\n", id, *omapSince, v.Samples, v.P25, v.P50, v.P90, *pct, v.Used)
 	}
 	if len(cal.Client) > 0 {
 		fmt.Printf("  клиенты на OSD: %-6s %16s %16s %16s %18s\n", "класс", "p50", "p95", "p99", "во время recovery")

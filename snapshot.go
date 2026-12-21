@@ -55,6 +55,7 @@ func (p Pool) shardFactor() float64 {
 }
 
 type OSDDump struct {
+	FSID              string  `json:"fsid"`
 	Epoch             int     `json:"epoch"`
 	Flags             string  `json:"flags"`
 	FullRatio         float64 `json:"full_ratio"`
@@ -90,6 +91,8 @@ type PGStat struct {
 	Up      []int  `json:"up"`
 	Acting  []int  `json:"acting"`
 	StatSum struct {
+		OMAPBytes  int64 `json:"num_omap_bytes"`
+		OMAPKeys   int64 `json:"num_omap_keys"`
 		NumBytes   int64 `json:"num_bytes"`
 		NumObjects int64 `json:"num_objects"`
 	} `json:"stat_sum"`

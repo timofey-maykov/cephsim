@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/timofey-maykov/cephsim/crush"
@@ -27,13 +28,15 @@ func degrading(a string) bool { return a == ActMaintenance || a == ActFailure ||
 func withTargets(a string) bool { return a == ActMaintenance || a == ActFailure || a == ActDrain }
 
 type Scenario struct {
-	GapPP     float64            `json:"gap_pp,omitempty"`
-	Action    string             `json:"action"`
-	Targets   []string           `json:"targets"`
-	NoOut     bool               `json:"noout"`
-	Window    time.Duration      `json:"window"`
-	Backfills int                `json:"backfills"`
-	SlotMBps  map[string]float64 `json:"slot_mbps"`
+	OMAPRates    map[string]OMAPRate `json:"-"`
+	BalancerPlan string              `json:"-"`
+	GapPP        float64             `json:"gap_pp,omitempty"`
+	Action       string              `json:"action"`
+	Targets      []string            `json:"targets"`
+	NoOut        bool                `json:"noout"`
+	Window       time.Duration       `json:"window"`
+	Backfills    int                 `json:"backfills"`
+	SlotMBps     map[string]float64  `json:"slot_mbps"`
 	// Объектов/с на слот по классам: для пулов с мелкими объектами recovery упирается в них, а не в байты.
 	// Нет значения для класса - ограничения по объектам нет.
 	SlotOps map[string]float64 `json:"slot_objects_per_sec,omitempty"`
@@ -83,18 +86,19 @@ type PoolImpact struct {
 }
 
 type OSDProj struct {
-	ID     int     `json:"id"`
-	Host   string  `json:"host"`
-	Rack   string  `json:"rack"`
-	Class  string  `json:"class"`
-	Before float64 `json:"before"`
-	After  float64 `json:"after"`
-	In     int64   `json:"in_bytes"`
-	Out    int64   `json:"out_bytes"`
-	InObj  int64   `json:"in_objects"`
-	OutObj int64   `json:"out_objects"`
-	Limit  string  `json:"limit,omitempty"` // bytes, objects или mclock: что определяет время этого OSD
-	gone   bool
+	planIn, planOut []planMove
+	ID              int     `json:"id"`
+	Host            string  `json:"host"`
+	Rack            string  `json:"rack"`
+	Class           string  `json:"class"`
+	Before          float64 `json:"before"`
+	After           float64 `json:"after"`
+	In              int64   `json:"in_bytes"`
+	Out             int64   `json:"out_bytes"`
+	InObj           int64   `json:"in_objects"`
+	OutObj          int64   `json:"out_objects"`
+	Limit           string  `json:"limit,omitempty"` // bytes, objects или mclock: что определяет время этого OSD
+	gone            bool
 }
 
 // Core - всё, что не зависит от backfills, noout и окна: доступность и новая раскладка.
@@ -253,6 +257,7 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 	// Доступность: копии теряются только при выключении OSD.
 	pgBytes := map[string]int64{}
 	pgObjs := map[string]int64{}
+	omapBytes := map[string]int64{}
 	for _, pg := range s.PGs {
 		pool, ok := s.Pools[pg.PoolID()]
 		if !ok {
@@ -263,6 +268,9 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 		c.TotalPGs++
 		pgBytes[pg.PGID] = pg.StatSum.NumBytes
 		pgObjs[pg.PGID] = pg.StatSum.NumObjects
+		if sc.BalancerPlan != "" {
+			omapBytes[pg.PGID] = pg.StatSum.OMAPBytes
+		}
 		if !ch.degrade {
 			continue
 		}
@@ -316,7 +324,29 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 	// Раскладка до и после считается своим портом CRUSH: osdmaptool не умеет out для группы OSD.
 	base := s.baseMapping()
 	var next Mapping
-	if sc.Action == ActRebalance {
+	if sc.Action == ActRebalance && sc.BalancerPlan != "" {
+		var err error
+		next, c.Rebalance, err = applyBalancerPlan(s, sc.BalancerPlan, base)
+		if err != nil {
+			return nil, err
+		}
+		b := c.Rebalance
+		b.OMAPByPool = map[string]OMAPRate{}
+		for i := range b.Moves {
+			m := &b.Moves[i]
+			if m.OMAPKeys == 0 {
+				continue
+			}
+			pool, _, _ := strings.Cut(m.PG, ".")
+			r := sc.OMAPRates[pool]
+			b.OMAPByPool[pool] = r
+			m.keyRate = r.Used
+		}
+		c.Change = fmt.Sprintf("План Ceph Balancer e%d, снимок e%d. Переносов %d, PG без изменений %d.", b.PlanEpoch, s.Dump.Epoch, len(b.Moves), b.Unchanged)
+		if b.OMAPBytes > 0 || b.OMAPKeys > 0 {
+			c.Change += fmt.Sprintf(" В объём включены %s OMAP (%s ключей).", bytesH(b.OMAPBytes), num(int(b.OMAPKeys)))
+		}
+	} else if sc.Action == ActRebalance {
 		var err error
 		next, c.Rebalance, err = rebalance(s, sc, base)
 		if err != nil {
@@ -381,7 +411,7 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 	movedPG := map[string]bool{}
 	for _, pc := range pieces {
 		old, nw, pool := pc.old, pc.nw, pc.pool
-		shard := int64(float64(pc.bytes) * pool.shardFactor())
+		shard := int64(float64(pc.bytes)*pool.shardFactor()) + omapBytes[pc.pgid]
 		// Шард EC хранит кусок каждого объекта, так что объектов в шарде столько же, сколько в PG.
 		objs := pc.objs
 
@@ -441,6 +471,18 @@ func Analyze(s *Snapshot, sc Scenario, needRemap bool) (*Core, error) {
 		kb := float64(ch.s.DF[id].KB)
 		p.After = (float64(ch.s.DF[id].KBUsed)*1024 + float64(delta[id])) / (kb * 1024)
 	}
+	if b := c.Rebalance; b != nil && b.PlanEpoch > 0 {
+		for _, m := range b.Moves {
+			src, dst := c.OSDProj[m.From], c.OSDProj[m.To]
+			src.planOut = append(src.planOut, m)
+			dst.planIn = append(dst.planIn, m)
+		}
+		b.Before[0], b.After[0] = 1, 1
+		for _, p := range c.OSDProj {
+			b.Before = [2]float64{min(b.Before[0], p.Before), max(b.Before[1], p.Before)}
+			b.After = [2]float64{min(b.After[0], p.After), max(b.After[1], p.After)}
+		}
+	}
 	return c, nil
 }
 
@@ -485,7 +527,7 @@ func recoveryTime(c *Core, sc Scenario) (time.Duration, *OSDProj) {
 	var worst float64
 	var who *OSDProj
 	for _, p := range c.OSDProj {
-		if t, limit := osdTime(p, sc); t > worst {
+		if t, limit := osdTime(p, sc); t > worst || (t == worst && who != nil && p.ID < who.ID) {
 			q := *p
 			q.Limit = limit
 			worst, who = t, &q
@@ -510,6 +552,12 @@ func osdTime(p *OSDProj, sc Scenario) (float64, string) {
 	if ops := sc.SlotOps[p.Class]; ops > 0 {
 		if to := objs / (b * ops); to > t {
 			t, limit = to, "objects"
+		}
+	}
+	if len(p.planIn)+len(p.planOut) > 0 {
+		t, limit = planSlotTime(p.planIn, sc.Backfills, rate, sc.SlotOps[p.Class])
+		if out, why := planSlotTime(p.planOut, sc.Backfills, rate, sc.SlotOps[p.Class]); out > t {
+			t, limit = out, why
 		}
 	}
 	if v := sc.MClock.view(p.Class, sc.Client[p.Class]); v.Configured && v.RecShare > 0 {
@@ -670,6 +718,19 @@ func assess(r *Result, sc Scenario) []Reason {
 	add := func(l Level, f string, a ...any) { out = append(out, Reason{l, fmt.Sprintf(f, a...)}) }
 	pct := func(v float64) float64 { return v * 100 }
 
+	if b := r.Rebalance; b != nil && b.PlanEpoch > 0 {
+		if b.PlanEpoch < r.Epoch {
+			add(LevelWarn, "План старше снимка. Проверьте актуальность плана перед запуском.")
+		}
+		for _, id := range sortedKeys(b.OMAPByPool) {
+			if b.OMAPByPool[id].Used <= 0 {
+				add(LevelWarn, "Пул %s: нет замеров скорости OMAP. Время рассчитано без ограничения по ключам.", id)
+			}
+		}
+		if r.MovedObjects > 0 && (r.MovedBytes-b.OMAPBytes)/r.MovedObjects < 4096 {
+			add(LevelWarn, "Мало байт на объект. Время зависит от числа объектов и OMAP. ETA по байтам может быть неточной.")
+		}
+	}
 	if r.Incomplete > 0 {
 		add(LevelBad, "%s PG потеряют данные: осталось меньше k шардов (EC) или ни одной копии", num(r.Incomplete))
 	}
@@ -757,6 +818,9 @@ func plan(r *Result, sc Scenario) []string {
 	}
 	switch sc.Action {
 	case ActRebalance:
+		if r.Rebalance != nil && r.Rebalance.PlanEpoch > 0 {
+			return []string{"ceph balancer status", "ceph -s", "Сверить список PG с планом перед запуском."}
+		}
 		return []string{"ceph balancer status", "ceph -s", "Сохранить прогноз JSON до запуска. После старта уточнить ETA по метрикам через cephsim eta."}
 	case ActMaintenance:
 		if sc.NoOut {

@@ -31,7 +31,7 @@ const usage = `cephsim - симулятор изменений и отказов
   maintenance   хост выключается на окно работ и возвращается (-noout, -window)
   drain         вывод навсегда: OSD живы, пока с них уезжают данные
   failure       внезапная потеря хоста, стойки или OSD
-  rebalance     выравнивание заполненности OSD (-pool, -gap-pp)
+  rebalance     выравнивание заполненности OSD (-pool, -gap-pp) или -balancer-plan FILE
   expand        новые хосты с OSD (-add, можно несколько раз)
   rule          пул на другое CRUSH-правило (-pool и -rule или -new-rule)
   pgnum         новый pg_num пула (-pool, -pg-num)
@@ -117,6 +117,7 @@ func cmdSimulate(args []string) error {
 	pgNum := fs.Int("pg-num", 0, "pgnum: новый pg_num (pgp_num станет таким же)")
 	maxPG := fs.Int("max-pg-per-osd", 0, "mon_max_pg_per_osd (по умолчанию из снимка, иначе 250)")
 	parallel := fs.Int("parallel", 0, "rolling: не больше N хостов в партии (0 - сколько позволяет доступность)")
+	balancerPlan := fs.String("balancer-plan", "", "rebalance: файл JSON из ceph balancer dump <имя>")
 	gapPP := fs.Float64("gap-pp", 5, "rebalance: минимальная разница заполнения для переноса, п.п.")
 	gap := fs.Duration("gap", 15*time.Minute, "rolling: пауза между партиями")
 	assumeClean := fs.Bool("assume-clean", false, "доступность по up-наборам, как после завершения текущего recovery/backfill")
@@ -135,6 +136,20 @@ func cmdSimulate(args []string) error {
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage+"\nФлаги:\n"); fs.PrintDefaults() }
 	fs.Parse(args)
 
+	if *balancerPlan != "" {
+		if *action != ActRebalance || *poolName != "" {
+			return fmt.Errorf("-balancer-plan требует -action rebalance без -pool")
+		}
+		gapSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "gap-pp" {
+				gapSet = true
+			}
+		})
+		if gapSet {
+			return fmt.Errorf("-gap-pp не применяется к готовому плану")
+		}
+	}
 	switch *action {
 	case ActMaintenance, ActDrain, ActFailure, ActExpand, ActRule, ActPGNum, ActRolling, ActRebalance:
 	default:
@@ -155,6 +170,7 @@ func cmdSimulate(args []string) error {
 	if err != nil {
 		return err
 	}
+	var omapRates map[string]OMAPRate
 	opsMap := map[string]float64{}
 	if cal, err := LoadCalibration(*snap); err == nil {
 		for k, v := range cal.SlotMBps {
@@ -163,6 +179,7 @@ func cmdSimulate(args []string) error {
 		for k, v := range cal.SlotOps {
 			opsMap[k] = v
 		}
+		omapRates = cal.OMAP
 		s.Calibration = cal
 	} else if !os.IsNotExist(err) {
 		return err
@@ -202,7 +219,12 @@ func cmdSimulate(args []string) error {
 	}
 	switch *action {
 	case ActRebalance:
-		sc.GapPP = *gapPP
+		if *balancerPlan != "" {
+			sc.BalancerPlan = *balancerPlan
+			sc.OMAPRates = omapRates
+		} else {
+			sc.GapPP = *gapPP
+		}
 		if *target != "" || *noout || *assumeClean {
 			return fmt.Errorf("rebalance: нужен чистый снимок без -target, -noout и -assume-clean")
 		}

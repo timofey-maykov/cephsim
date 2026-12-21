@@ -18,6 +18,7 @@
 | `ceph_osd_recovery_bytes` | ceph-exporter (порт 9926) или mgr с perf counters | скорость слота, метод osd |
 | `ceph_osd_metadata` | mgr | класс OSD (`device_class`) |
 | `ceph_pool_recovering_bytes_per_sec` | mgr | скорость слота, метод pool |
+| `ceph_pool_recovering_keys_per_sec` | mgr | ключи OMAP в секунду по пулу |
 | `ceph_pool_recovering_objects_per_sec` | mgr | предел объектов |
 | `ceph_pg_backfilling`, `ceph_pg_recovering` | mgr | сколько PG пула в recovery |
 | `ceph_osd_op_r`, `_rw`, `_w`, `ceph_osd_op_r_out_bytes`, `ceph_osd_op_w_in_bytes` | ceph-exporter | клиентская нагрузка |
@@ -45,6 +46,21 @@ rate(ceph_osd_recovery_bytes[step]) * on(ceph_daemon) group_left(device_class) c
 3. Результат делится на `-backfills`, то есть на `osd_max_backfills` того периода.
 
 **Предел объектов** считается только по пулам (per-OSD счётчика объектов нет): `ceph_pool_recovering_objects_per_sec` / PG в recovery, перцентиль по классу.
+
+## OMAP
+
+У пула метаданных CephFS и индекса бакета могут быть разные размеры ключей и разная скорость восстановления, даже если оба лежат на одних SSD. Поэтому для готового плана upmap скорость OMAP берём по ID пула. Если за месяц в нужном пуле ничего не переносили, можно увеличить глубину истории только для OMAP.
+
+```bash
+./cephsim calibrate -snap "$SNAP" -prometheus "$PROM_URL" \
+  -selector 'cluster="demo"' -since 30d -omap-since 120d
+```
+
+За каждый интервал делим среднюю `ceph_pool_recovering_keys_per_sec` на сумму средних `ceph_pg_backfilling` и `ceph_pg_recovering`. При нескольких экспортёрах одного пула для каждой метрики берём максимум из их средних. В выборку попадают интервалы, где в среднем работала хотя бы одна PG и на неё приходился хотя бы один ключ в секунду. PG в очереди не считаем.
+
+В `calibration.json` смотрите `omap_by_pool`. Там есть число замеров, даты первого и последнего интервала, p25, p50, p90 и выбранная скорость в ключах в секунду на одну PG. Несколько десятков замеров могут относиться к одним работам. Перед анонсом проверьте, когда они проходили и с какой нагрузкой.
+
+Если подходящих замеров нет, в отчёте будет предупреждение. Скорость из другого пула cephsim не подставляет.
 
 ## Клиентская нагрузка
 

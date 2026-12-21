@@ -73,6 +73,7 @@ cephsim collect -o "$SNAP" -name demo -ceph "ssh -T admin@mon.example.org sudo -
 | `-prometheus URL` | - | API Prometheus; для кластерной VictoriaMetrics укажите URL с путём `/select/0/prometheus` |
 | `-selector` | - | метки одного кластера, например `'cluster="demo"'` |
 | `-since` | `30d` | глубина истории (`30d`, `72h`) |
+| `-omap-since` | как `-since` | [история OMAP](calibration.md#omap) по пулам. Для длинного периода сохраняется исходный шаг |
 | `-step` | `5m` | шаг выборки и окно `rate()`; растёт сам, если точек больше 10 000 |
 | `-source` | `pool` | `pool` и `auto` считают скорость на активную PG, `osd` включает прежний расчёт по OSD |
 | `-metric` | `ceph_osd_recovery_bytes` | только для `-source osd`, счётчик байт recovery на OSD |
@@ -185,6 +186,7 @@ cephsim simulate -snap DIR -action ACTION [флаги]
 | `-window` | maintenance, rolling | длительность работ (на партию в rolling), по умолчанию `3h` |
 | `-add SPEC` | expand | новый хост; флаг повторяется. Формат - в [scenarios.md](scenarios.md#expand) |
 | `-pool` | rule, pgnum, rebalance | имя или ID пула. Для rebalance можно не указывать |
+| `-balancer-plan FILE` | rebalance | [готовый план upmap](rebalance.md#если-план-уже-создан) из `ceph balancer dump` |
 | `-gap-pp` | rebalance | минимальная разница заполнения в процентных пунктах, по умолчанию 5 |
 | `-rule` | rule | существующее CRUSH-правило |
 | `-new-rule SPEC` | rule | новое правило. Формат - в [scenarios.md](scenarios.md#rule) |
@@ -216,6 +218,8 @@ cephsim simulate -snap "$SNAP" -action rolling -window 2h -assume-clean -format 
 | Поле | Что |
 |------|-----|
 | `rebalance` | `fill_before` и `fill_after` содержат минимум и максимум заполнения. В `pool_ids` только пулы с переносами |
+| `rebalance.omap_by_pool` | скорости обработки ключей для пулов из плана и число замеров |
+| `rebalance.moves[]` | переносы из плана. Для каждого указаны `pgid`, `from`, `to`, `bytes`, `objects`, `omap_bytes`, `omap_keys`. В `moved_bytes` учтены данные и OMAP |
 | `scenario` | входные параметры, включая скорости и нагрузку, с которыми считалось |
 | `verdict` | `ok`, `warn`, `bad` |
 | `reasons[]` | `{level, text}` - почему такой вердикт |
@@ -225,7 +229,7 @@ cephsim simulate -snap "$SNAP" -action rolling -window 2h -assume-clean -format 
 | `pg_lost_already_undersized` | из inactive/incomplete - те, что были неполными ещё до сценария |
 | `moved_bytes`, `moved_objects`, `moved_pgs` | переезд (байты и объекты считаются по каждой новой копии) |
 | `recovery_time`, `recovery_stalled` | время до конца переезда; stalled - упрётся в backfillfull |
-| `bottleneck` | OSD, определяющий время: `in_bytes`, `out_bytes`, `in_objects`, `out_objects`, `limit` (`bytes`, `objects`, `mclock`) |
+| `bottleneck` | OSD, определяющий время: `in_bytes`, `out_bytes`, `in_objects`, `out_objects`, `limit` (`bytes`, `objects`, `omap`, `mclock`) |
 | `catchup_bytes`, `catchup_time` | догон записей после maintenance с noout |
 | `max_osd_before`, `max_osd_after`, `top_osds[]` | заполненность OSD до и после |
 | `nearfull_before`, `nearfull_after`, `backfillfull_after`, `full_after` | сколько OSD выше порогов |

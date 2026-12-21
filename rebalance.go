@@ -8,9 +8,15 @@ import (
 )
 
 type BalanceStats struct {
-	Before  [2]float64 `json:"fill_before"`
-	After   [2]float64 `json:"fill_after"`
-	PoolIDs []int      `json:"pool_ids"`
+	OMAPByPool map[string]OMAPRate `json:"omap_by_pool,omitempty"`
+	OMAPBytes  int64               `json:"omap_bytes,omitempty"`
+	OMAPKeys   int64               `json:"omap_keys,omitempty"`
+	PlanEpoch  int                 `json:"plan_epoch,omitempty"`
+	Unchanged  int                 `json:"unchanged_pgs,omitempty"`
+	Moves      []planMove          `json:"moves,omitempty"`
+	Before     [2]float64          `json:"fill_before"`
+	After      [2]float64          `json:"fill_after"`
+	PoolIDs    []int               `json:"pool_ids"`
 }
 
 type balanceDisk struct {

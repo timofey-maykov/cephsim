@@ -49,6 +49,8 @@ cephsim simulate -snap "$SNAP" -action rebalance -pool rbd -gap-pp 5 -backfills 
 
 На тестовом снимке при таком пороге переедут 268 PG, около 39,2 TiB. Объём во всех трёх вариантах одинаковый. Меняется скорость, с которой OSD смогут принять и отдать данные.
 
+Если план уже создали в Ceph, [выгрузите его через balancer dump](rebalance.md#если-план-уже-создан) и передайте в `-balancer-plan`.
+
 [Как сохранить расчёт и уточнить ETA после запуска](rebalance.md)
 
 ## expand
